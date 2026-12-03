@@ -17,12 +17,17 @@ use duckdb_neo::{
     bind_arguments::BindArguments,
     connection::Context,
     data_chunk::DataChunk,
+    data_source::{
+        DataSourceBuilder, DataSourceCallbacks, DataSourceClaimBatchCallbacks,
+        DataSourceInitGlobalCallbacks, DataSourceInitLocalCallbacks, ExecInfo, InitGlobalInfo,
+        InitLocalInfo,
+    },
     logical_type::LogicalTypeID,
     multi_file::MultiFileFunctionBuilder,
     signature::{FunctionParameter, SignatureBuilder},
     table_function::{
-        BindFunctionHandle, BindInfoApi, ExecColumnInfo, InitColumnData, TableClaimBatchCallbacks,
-        TableFunctionBuilder, TableFunctionCallbacks, TableGetBindInfoCallbacks,
+        BindFunctionHandle, BindInfoApi, ColumnIndex, TableFunctionBuilder, TableFunctionCallbacks,
+        TableGetBindInfoCallbacks,
     },
     types::Any,
     vector::Unknown,
@@ -32,7 +37,7 @@ use crate::avro::binary::Decoder;
 use crate::avro::codec::Codec;
 use crate::avro::container::{BlockInfo, FileInfo};
 use crate::decode::{Column, fill_vector, skip};
-use crate::error::{binder, invalid_input};
+use crate::error::{binder, internal, invalid_input};
 use crate::file::{FileArgument, read_file};
 use crate::types::{AvroColumn, AvroType, transform_avro_type, transform_schema};
 
@@ -288,14 +293,12 @@ impl ScanState {
     }
 }
 
-/// The table function behind `read_single_avro_file`.
+/// Binds `read_single_avro_file`.
 #[derive(Debug)]
 pub struct AvroScan;
 
 impl TableFunctionCallbacks for AvroScan {
     type BindData = AvroFile;
-    type LocalState = ScanState;
-    type GlobalState = AtomicUsize;
 
     fn bind(
         &self,
@@ -316,45 +319,16 @@ impl TableFunctionCallbacks for AvroScan {
         }
         Ok(file)
     }
+}
 
-    fn init_global_state(
-        &self,
-        _context: &Context,
-        _bind_data: &AvroFile,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<AtomicUsize>> {
-        Ok(Some(AtomicUsize::new(0)))
-    }
+/// Reads the batches of blocks of one file, which the threads claim one at a time.
+#[derive(Debug)]
+pub struct AvroScanSource;
 
-    fn max_threads(
-        &self,
-        _context: &Context,
-        bind_data: &AvroFile,
-        _global_state: Option<&AtomicUsize>,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(bind_data.batch_count().max(1)))
-    }
-
-    fn init_local_state(
-        &self,
-        _context: &Context,
-        bind_data: &AvroFile,
-        _global_state: Option<&AtomicUsize>,
-        column_data: InitColumnData<'_>,
-    ) -> Result<Option<ScanState>> {
-        let column_ids = (0..column_data.count()?)
-            .map(|index| column_data.get_column_index(index))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some(ScanState {
-            rows: RowReader::new(bind_data, &column_ids)?,
-            blocks: 0..0,
-            block: None,
-            scratch: Vec::new(),
-            position: 0,
-            rows_read: 0,
-        }))
-    }
+impl DataSourceCallbacks for AvroScanSource {
+    type BindData = AvroFile;
+    type GlobalState = AtomicUsize;
+    type LocalState = ScanState;
 
     fn exec(
         &self,
@@ -363,7 +337,7 @@ impl TableFunctionCallbacks for AvroScan {
         local_state: Option<&mut ScanState>,
         _global_state: Option<&AtomicUsize>,
         output: &mut DataChunk<'_>,
-        _column_info: ExecColumnInfo<'_>,
+        _exec_info: ExecInfo<'_>,
     ) -> Result<()> {
         match local_state {
             Some(state) => state.scan(bind_data, output),
@@ -372,7 +346,48 @@ impl TableFunctionCallbacks for AvroScan {
     }
 }
 
-impl TableClaimBatchCallbacks for AvroScan {
+impl DataSourceInitGlobalCallbacks for AvroScanSource {
+    fn init_global(
+        &self,
+        _context: &Context,
+        bind_data: &AvroFile,
+        info: InitGlobalInfo<'_>,
+    ) -> Result<AtomicUsize> {
+        if let Some(threads) = NonZeroUsize::new(bind_data.batch_count()) {
+            info.set_max_threads(threads)?;
+        }
+        Ok(AtomicUsize::new(0))
+    }
+}
+
+impl DataSourceInitLocalCallbacks for AvroScanSource {
+    fn init_local(
+        &self,
+        _context: &Context,
+        bind_data: &AvroFile,
+        _global_state: Option<&AtomicUsize>,
+        info: InitLocalInfo<'_>,
+    ) -> Result<ScanState> {
+        let column_ids = (0..info.count()?)
+            .map(|index| match info.get_column_index(index)? {
+                ColumnIndex::Declared(column) => Ok(column),
+                ColumnIndex::Virtual(column) => {
+                    Err(internal(format!("Unsupported virtual column {column:?}")))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ScanState {
+            rows: RowReader::new(bind_data, &column_ids)?,
+            blocks: 0..0,
+            block: None,
+            scratch: Vec::new(),
+            position: 0,
+            rows_read: 0,
+        })
+    }
+}
+
+impl DataSourceClaimBatchCallbacks for AvroScanSource {
     fn claim_batch(
         &self,
         _context: &Context,
@@ -438,11 +453,14 @@ impl TableGetBindInfoCallbacks for AvroScan {
 }
 
 /// `read_single_avro_file(file)`, which reads a single file given as a path or as a file struct.
-pub fn single_file_function() -> TableFunctionBuilder<AvroScan> {
+pub fn single_file_function() -> TableFunctionBuilder<AvroScan, AvroScanSource> {
     let signature = SignatureBuilder::new().param(FunctionParameter::new::<Any>("file"));
-    TableFunctionBuilder::new(SINGLE_FILE_FUNCTION, signature, AvroScan)
+    let source = DataSourceBuilder::new(AvroScanSource)
+        .with_init_global()
+        .with_init_local()
+        .with_claim_batch();
+    TableFunctionBuilder::new(SINGLE_FILE_FUNCTION, signature, AvroScan, source)
         .with_projection_pushdown(true)
-        .with_claim_batch()
         .with_get_bind_info()
 }
 

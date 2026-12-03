@@ -39,7 +39,7 @@ enum EncoderKind {
     TimestampTzNs,
     Uuid,
     Decimal {
-        width: u8,
+        width: u32,
         size: usize,
     },
     Struct(Vec<(usize, ColumnEncoder)>),

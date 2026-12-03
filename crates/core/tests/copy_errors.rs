@@ -435,21 +435,18 @@ fn null_into_required_field() -> Result<()> {
 }
 
 #[test]
-fn decimal_width_is_checked_by_duckdb() -> Result<()> {
+fn decimal_wider_than_38_is_rejected() -> Result<()> {
     let conn = connect()?;
     let dir = test_dir("decimal");
-    let error = copy_error(
-        &conn,
-        &dir,
-        "FROM (VALUES (-1.3::DECIMAL(10000,1)), (NULL)) t(decimal_col)",
-        "FORMAT AVRO",
-    );
-    assert!(
-        error
-            .message
-            .contains("Type \"DECIMAL\" does not accept type parameters"),
-        "{}",
-        error.message
+    assert_error(
+        &copy_error(
+            &conn,
+            &dir,
+            "FROM (VALUES (-1.3::DECIMAL(10000,1)), (NULL)) t(decimal_col)",
+            "FORMAT AVRO",
+        ),
+        DuckDBError::QueryNotImplemented,
+        "Unsupported DECIMAL width 10000: COPY TO Avro writes DECIMAL up to width 38",
     );
     Ok(())
 }

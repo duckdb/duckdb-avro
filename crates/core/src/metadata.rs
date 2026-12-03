@@ -7,12 +7,13 @@ use duckdb_neo::{
     bind_arguments::BindArguments,
     connection::Context,
     data_chunk::DataChunk,
+    data_source::{
+        DataSourceBuilder, DataSourceCallbacks, DataSourceInitGlobalCallbacks, ExecInfo,
+        InitGlobalInfo,
+    },
     logical_type::{LogicalType, LogicalTypeID},
     signature::{FunctionParameter, SignatureBuilder},
-    table_function::{
-        BindFunctionHandle, ExecColumnInfo, InitColumnData, TableFunctionBuilder,
-        TableFunctionCallbacks,
-    },
+    table_function::{BindFunctionHandle, TableFunctionBuilder, TableFunctionCallbacks},
 };
 
 use crate::avro::container::FileInfo;
@@ -30,8 +31,6 @@ pub struct AvroMetadata;
 
 impl TableFunctionCallbacks for AvroMetadata {
     type BindData = String;
-    type LocalState = ();
-    type GlobalState = MetadataState;
 
     fn bind(
         &self,
@@ -49,13 +48,19 @@ impl TableFunctionCallbacks for AvroMetadata {
             .flatten()
             .ok_or_else(|| binder("avro_metadata requires a constant path"))
     }
+}
 
-    fn init_global_state(
+/// Emits the metadata entries of the file.
+#[derive(Debug)]
+pub struct MetadataSource;
+
+impl DataSourceInitGlobalCallbacks for MetadataSource {
+    fn init_global(
         &self,
         context: &Context,
         path: &String,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<MetadataState>> {
+        _info: InitGlobalInfo<'_>,
+    ) -> Result<MetadataState> {
         let file = FileArgument {
             path: path.clone(),
             options: Vec::new(),
@@ -68,12 +73,17 @@ impl TableFunctionCallbacks for AvroMetadata {
             .into_iter()
             .map(|(key, value)| (key, String::from_utf8_lossy(&value).into_owned()))
             .collect();
-        let state = MetadataState {
+        Ok(MetadataState {
             entries,
             offset: Mutex::new(0),
-        };
-        Ok(Some(state))
+        })
     }
+}
+
+impl DataSourceCallbacks for MetadataSource {
+    type BindData = String;
+    type GlobalState = MetadataState;
+    type LocalState = ();
 
     fn exec(
         &self,
@@ -82,7 +92,7 @@ impl TableFunctionCallbacks for AvroMetadata {
         _local_state: Option<&mut ()>,
         global_state: Option<&MetadataState>,
         output: &mut DataChunk<'_>,
-        _column_info: ExecColumnInfo<'_>,
+        _exec_info: ExecInfo<'_>,
     ) -> Result<()> {
         let Some(state) = global_state else {
             return Ok(());
@@ -114,7 +124,8 @@ impl TableFunctionCallbacks for AvroMetadata {
 }
 
 /// `avro_metadata(path)`.
-pub fn table_function() -> TableFunctionBuilder<AvroMetadata> {
+pub fn table_function() -> TableFunctionBuilder<AvroMetadata, MetadataSource> {
     let signature = SignatureBuilder::new().param(FunctionParameter::new::<String>("path"));
-    TableFunctionBuilder::new("avro_metadata", signature, AvroMetadata)
+    let source = DataSourceBuilder::new(MetadataSource).with_init_global();
+    TableFunctionBuilder::new("avro_metadata", signature, AvroMetadata, source)
 }

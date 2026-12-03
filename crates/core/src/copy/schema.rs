@@ -22,11 +22,16 @@ const DECIMAL_BITS_REQUIRED: [u32; 39] = [
 ];
 
 /// The size of the Avro fixed that holds every value of a DECIMAL of `width` digits, sign included.
-pub fn decimal_fixed_size(width: u8) -> Result<usize> {
+pub fn decimal_fixed_size(width: u32) -> Result<usize> {
     DECIMAL_BITS_REQUIRED
-        .get(usize::from(width))
+        .get(width as usize)
         .map(|bits| (bits + 1).div_ceil(8) as usize)
-        .ok_or_else(|| internal(format!("Unsupported DECIMAL width {width}")))
+        .ok_or_else(|| {
+            not_implemented(format!(
+                "Unsupported DECIMAL width {width}: COPY TO Avro writes DECIMAL up to width {}",
+                DECIMAL_BITS_REQUIRED.len() - 1
+            ))
+        })
 }
 
 /// The type of the `index`th parameter of a LIST, MAP or STRUCT type.
