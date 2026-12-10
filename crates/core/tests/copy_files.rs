@@ -233,6 +233,7 @@ fn null_type_is_never_wrapped_in_a_union() -> Result<()> {
         assert_eq!(fields[3]["type"][1]["items"], "null");
         assert_eq!(fields[4]["type"][1]["items"]["fields"][1]["type"], "null");
     }
+
     let schema: serde_json::Value = serde_json::from_str(&schema_json(&with_ids)).unwrap();
     assert_eq!(schema["fields"][2]["type"][1]["name"], "r102");
     assert_eq!(
@@ -868,6 +869,7 @@ fn every_row_is_kept_across_block_boundaries() -> Result<()> {
             .collect::<Vec<_>>();
         assert_eq!(all, row.repeat(8192));
     }
+
     let partitioned = dir.join("partitioned");
     copy(
         &conn,
@@ -897,6 +899,7 @@ fn every_row_is_kept_across_block_boundaries() -> Result<()> {
 fn every_chunk_is_one_block() -> Result<()> {
     let conn = connect()?;
     let dir = test_dir("block_sizes");
+
     for (file, query, expected) in [
         (
             "small_rows.avro",

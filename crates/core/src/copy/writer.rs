@@ -82,6 +82,7 @@ impl AvroFileWriter {
                     chunk.get_vector_at::<Unknown>(index)?,
                 )?);
             }
+
             let row_count = chunk.row_count()?;
             for index in 0..row_count {
                 row.clear();

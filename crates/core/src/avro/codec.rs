@@ -145,6 +145,7 @@ fn decode_deflate(data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
         if out.len() == out.capacity() {
             out.reserve_exact(out.capacity().min(max_len - out.len()));
         }
+
         let consumed = inflater.total_in() as usize;
         let produced = out.len();
         let status = inflater

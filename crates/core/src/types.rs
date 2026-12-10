@@ -643,6 +643,7 @@ impl AvroType {
             }
             return Ok(AvroColumn::new(name, null_type(context)?));
         }
+
         let mut result =
             AvroColumn::new(name, named_type(context, LogicalTypeID::Union, &children)?);
         result.children = children;

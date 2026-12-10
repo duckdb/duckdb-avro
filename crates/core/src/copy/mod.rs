@@ -32,12 +32,6 @@ struct CopyOptions {
     recognized: Vec<bool>,
 }
 
-fn is_bare(value: &Value) -> Result<bool> {
-    Ok(!value.is_null()?
-        && value.logical_type()?.id()? == LogicalTypeID::Boolean
-        && value.get::<bool>()? == Some(true))
-}
-
 impl CopyOptions {
     fn new(bind_info: &CopyToBindInfo) -> Result<Self> {
         let count = bind_info.option_count()?;
@@ -101,6 +95,7 @@ impl CopyOptions {
                 "'METADATA' is expected to be provided as a STRUCT of key-value string metadata",
             ));
         }
+
         let mut metadata = Vec::new();
         for (index, (key, _)) in logical_type.get_params()?.into_iter().enumerate() {
             // The format reserves the `avro.` keys, and the header already holds the schema and the codec.
@@ -151,6 +146,12 @@ impl CopyOptions {
     }
 }
 
+fn is_bare(value: &Value) -> Result<bool> {
+    Ok(!value.is_null()?
+        && value.logical_type()?.id()? == LogicalTypeID::Boolean
+        && value.get::<bool>()? == Some(true))
+}
+
 fn varchar_option(value: &Value) -> Result<Option<String>> {
     if value.logical_type()?.id()? != LogicalTypeID::Varchar {
         return Ok(None);
@@ -194,6 +195,7 @@ fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindDat
     if let Some(sanitize) = options.parse_sanitize_field_names()? {
         generator.sanitize_field_names = sanitize;
     }
+
     let schema_json = generator.generate()?;
 
     let codec_name = options.parse_codec()?;

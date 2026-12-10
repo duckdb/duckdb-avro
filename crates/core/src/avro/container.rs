@@ -56,6 +56,7 @@ impl FileInfo {
         if data.get(..MAGIC.len()) != Some(&MAGIC[..]) {
             return Err(AvroError::new("Incorrect Avro container file magic number"));
         }
+
         let mut decoder = Decoder::new(&data[MAGIC.len()..]);
         let metadata = read_metadata(&mut decoder).prefixed("Cannot read file header: ")?;
 
@@ -172,6 +173,7 @@ fn index_blocks(
         if count < 0 || size < 0 {
             return Err(AvroError::new("Invalid Avro file block count or size"));
         }
+
         let size = usize::try_from(size)
             .ok()
             .filter(|&size| size <= decoder.remaining())

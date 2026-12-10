@@ -36,6 +36,7 @@ fn every_test_file_parses_and_decodes() {
     let files = all_files();
     assert!(files.len() >= 50, "found only {} files", files.len());
     let dir = test_dir();
+
     for required in [
         "iceberg",
         "sql/timestamp_millis.avro",
@@ -65,6 +66,7 @@ fn every_test_file_parses_and_decodes() {
             decoded_bytes += decoded.len();
             objects += block.object_count;
         }
+
         let codec = info.codec.name();
         println!(
             "{}: codec {codec}, {} blocks, {objects} objects, {decoded_bytes} bytes",

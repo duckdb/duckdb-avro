@@ -333,6 +333,7 @@ impl<'a> SchemaGenerator<'a> {
         if element_field_id.is_none_or(|element| element.nullable) {
             items = make_nullable(items);
         }
+
         let mut object = members([("items", items)]);
         if let Some(element) = element_field_id {
             object.insert("element-id".to_owned(), Json::from(element.field_id()?));
@@ -381,6 +382,7 @@ impl<'a> SchemaGenerator<'a> {
         if field_id.is_none_or(|field_id| field_id.nullable) {
             field_type = make_nullable(field_type);
         }
+
         let mut field = Map::new();
         field.insert("type".to_owned(), field_type);
         if let Some(field_id) = field_id {

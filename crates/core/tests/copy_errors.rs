@@ -447,6 +447,7 @@ fn failed_copy_leaves_no_file() -> Result<()> {
 #[test]
 fn write_failure_in_header() -> Result<()> {
     let conn = connect()?;
+
     for _ in 0..3 {
         let error = error_of(
             &conn,
@@ -458,6 +459,7 @@ fn write_failure_in_header() -> Result<()> {
             error.message
         );
     }
+
     let dir = test_dir("after_failure");
     let target = dir.join("after.avro");
     conn.execute(

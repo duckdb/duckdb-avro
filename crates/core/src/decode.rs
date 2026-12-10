@@ -84,6 +84,7 @@ fn read_block_count(
         }
         decoder.read_long().prefixed(messages.size)?;
     }
+
     let count = count.unsigned_abs();
     let items = items_before.saturating_add(count);
     match decoder.remaining().checked_div(item_size) {
@@ -185,6 +186,7 @@ fn parse_uuid(text: &[u8]) -> Option<[u8; 16]> {
     if text.len() != 36 {
         return None;
     }
+
     let mut bytes = [0u8; 16];
     let mut nibble = 0;
     for (index, &c) in text.iter().enumerate() {
@@ -859,6 +861,7 @@ impl MapColumns {
             if std::str::from_utf8(key).is_err() {
                 return Err(invalid_string());
             }
+
             let entries = self.keys.len() - offset;
             if entries == MAP_HASH_THRESHOLD && index.is_none() {
                 index = Some(
@@ -867,6 +870,7 @@ impl MapColumns {
                         .collect(),
                 );
             }
+
             let existing = match &index {
                 Some(index) => index.get(key).copied(),
                 None => (offset..self.keys.len()).find(|row| self.keys.key(*row) == key),

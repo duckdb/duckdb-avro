@@ -113,6 +113,7 @@ fn column_type<'t>(
     if let Some((_, col_type)) = name_to_type.iter().find(|(name, _)| *name == col_name) {
         return Ok(col_type);
     }
+
     let names = name_to_type
         .iter()
         .map(|(name, _)| name.as_str())
@@ -177,12 +178,14 @@ impl FieldIdParser<'_> {
                 "Expected FIELD_IDS to be a STRUCT, e.g., {{col1: 42, col2: {{{DUCKDB_FIELD_ID}: 43, nested_col: 44}}, col3: 44}}"
             )));
         }
+
         let mut field_ids = ChildFieldIds::default();
         for (index, (name, _)) in struct_type.get_params()?.into_iter().enumerate() {
             let col_name = name.to_ascii_lowercase();
             if col_name == DUCKDB_FIELD_ID || col_name == DUCKDB_NULLABLE_ID {
                 continue;
             }
+
             let col_type = column_type(name_to_type, &col_name)?;
             let entry = FieldIdEntry::read(field_ids_value, index)?;
             let mut field_id = match &entry.field_id {
@@ -226,6 +229,7 @@ impl FieldIdParser<'_> {
                 "Duplicate field_id {id} found in FIELD_IDS"
             )));
         }
+
         let mut field_id = FieldId {
             id: Some(id),
             ..FieldId::default()

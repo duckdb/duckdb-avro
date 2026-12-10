@@ -2,8 +2,7 @@
 //! top of it that adds globbing, lists of files, `filename`, `union_by_name`, hive partitioning and the like.
 //!
 //! A file is read into memory and its blocks are indexed at bind time; the scan then hands out a run of consecutive
-//! blocks holding at least a chunk of rows per batch, so
-//! a single file is read by several threads in parallel.
+//! blocks holding at least a chunk of rows per batch, so a single file is read by several threads in parallel.
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -39,7 +38,7 @@ use crate::avro::container::{BlockInfo, FileInfo};
 use crate::decode::{Column, fill_vector, read_union_branch, skip};
 use crate::error::{binder, internal, invalid_input};
 use crate::file::FileArgument;
-use crate::types::{AvroColumn, AvroType, transform_schema};
+use crate::types::{AvroColumn, AvroKind, AvroType, transform_schema};
 
 const SINGLE_FILE_FUNCTION: &str = "read_single_avro_file";
 const BATCH_ROWS: u64 = 2048;
@@ -90,12 +89,12 @@ impl AvroFile {
             batches.push(start..info.blocks.len());
         }
         Ok(AvroFile {
-            batches,
             buffer,
             info,
             avro_type: Arc::new(avro_type),
             root_is_struct,
             columns,
+            batches,
         })
     }
 }
@@ -111,17 +110,6 @@ enum RowReader {
     },
 }
 
-fn root_record(root: &AvroType) -> &AvroType {
-    let mut record = root;
-    while record.kind == crate::types::AvroKind::Union {
-        let branch = record
-            .single_member_branch()
-            .expect("a STRUCT root has one member");
-        record = &record.children[branch].1;
-    }
-    record
-}
-
 impl RowReader {
     fn new(file: &AvroFile, column_ids: &[usize]) -> Result<RowReader> {
         if !file.root_is_struct {
@@ -132,6 +120,7 @@ impl RowReader {
             }
             return Ok(RowReader::Value(Column::new(&file.avro_type)?));
         }
+
         let record = root_record(&file.avro_type);
         let mut fields = vec![None; record.children.len()];
         let mut columns = Vec::with_capacity(column_ids.len());
@@ -173,7 +162,7 @@ impl RowReader {
             } => (root, fields, columns),
         };
         let mut record: &AvroType = root;
-        while record.kind == crate::types::AvroKind::Union {
+        while record.kind == AvroKind::Union {
             let branch = read_union_branch(decoder, record.children.len())?;
             record = &record.children[branch].1;
             if record.type_id == LogicalTypeID::SqlNull {
@@ -189,6 +178,17 @@ impl RowReader {
         }
         Ok(())
     }
+}
+
+fn root_record(root: &AvroType) -> &AvroType {
+    let mut record = root;
+    while record.kind == AvroKind::Union {
+        let branch = record
+            .single_member_branch()
+            .expect("a STRUCT root has one member");
+        record = &record.children[branch].1;
+    }
+    record
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -209,6 +209,17 @@ pub struct ScanState {
 }
 
 impl ScanState {
+    fn new(rows: RowReader) -> Self {
+        ScanState {
+            rows,
+            blocks: 0..0,
+            block: None,
+            scratch: Vec::new(),
+            position: 0,
+            rows_read: 0,
+        }
+    }
+
     fn select_block(&mut self, file: &AvroFile, block: &BlockInfo) -> Result<BlockData> {
         if file.info.codec == Codec::Null {
             return Ok(BlockData::File {
@@ -216,6 +227,7 @@ impl ScanState {
                 size: block.size,
             });
         }
+
         let size = file
             .info
             .decode_block(&file.buffer, block, &mut self.scratch)?
@@ -265,6 +277,7 @@ impl ScanState {
         if let Some(selected) = self.block {
             return Ok(Some(selected));
         }
+
         let Some(index) = self.blocks.next() else {
             return Ok(None);
         };
@@ -307,6 +320,7 @@ impl TableFunctionCallbacks for AvroScan {
             ))
         })?;
         let file = AvroFile::open(context, &FileArgument::try_from(&file)?)?;
+
         for column in &file.columns {
             bind_handle.add_result_column(&column.name, &column.logical_type)?;
         }
@@ -369,14 +383,7 @@ impl DataSourceInitLocalCallbacks for AvroScanSource {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(ScanState {
-            rows: RowReader::new(bind_data, &column_ids)?,
-            blocks: 0..0,
-            block: None,
-            scratch: Vec::new(),
-            position: 0,
-            rows_read: 0,
-        })
+        Ok(ScanState::new(RowReader::new(bind_data, &column_ids)?))
     }
 }
 

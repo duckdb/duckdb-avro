@@ -102,6 +102,7 @@ impl<'a> Decoder<'a> {
                 "Cannot read {size} bytes from memory buffer"
             )));
         }
+
         let bytes = &self.data[self.pos..self.pos + size];
         self.pos += size;
         Ok(bytes)

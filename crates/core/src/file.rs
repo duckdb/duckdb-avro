@@ -37,6 +37,7 @@ impl TryFrom<&Value> for FileArgument {
         if file.is_null()? {
             return Err(invalid_input("A file cannot be NULL"));
         }
+
         let file_type = file.logical_type()?;
         match file_type.id()? {
             LogicalTypeID::Varchar => {
@@ -52,6 +53,7 @@ impl TryFrom<&Value> for FileArgument {
                 )));
             }
         }
+
         let mut path = None;
         let mut options = Vec::new();
         for (index, (name, _)) in file_type.get_params()?.into_iter().enumerate() {
@@ -70,6 +72,7 @@ impl TryFrom<&Value> for FileArgument {
                 options.push((name, child));
             }
         }
+
         let path = path.ok_or_else(|| {
             invalid_input(
                 "A file struct must have a non-NULL VARCHAR \"filename\" field holding the path of the file",
@@ -89,6 +92,7 @@ impl FileArgument {
         for (name, value) in &self.options {
             builder = builder.set_value(name, value)?;
         }
+
         let handle = builder.open()?;
         let size =
             usize::try_from(handle.size()?).map_err(|_| invalid_input("Avro file is too large"))?;

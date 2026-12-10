@@ -61,6 +61,21 @@ pub struct ColumnEncoder {
     kind: EncoderKind,
 }
 
+/// The encoders of the columns of the root record of `schema`.
+pub fn column_encoders(schema: &Schema, types: &[LogicalType]) -> Result<Vec<ColumnEncoder>> {
+    let Node::Record { fields, .. } = schema.node(schema.resolve(schema.root())) else {
+        return Err(internal("The Avro schema of the file is not a record"));
+    };
+    if fields.len() != types.len() {
+        return Err(internal("The Avro schema does not match the columns"));
+    }
+    types
+        .iter()
+        .zip(fields)
+        .map(|(logical_type, field)| ColumnEncoder::new(logical_type, schema, field.schema))
+        .collect()
+}
+
 fn schema_mismatch(logical_type: &LogicalType) -> duckdb_neo::Error {
     internal(format!(
         "The Avro schema does not match the column type {}",
@@ -77,21 +92,6 @@ fn non_null_branch(schema: &Schema, node: NodeId) -> (bool, NodeId) {
         return (true, schema.resolve(*value));
     }
     (false, node)
-}
-
-/// The encoders of the columns of the root record of `schema`.
-pub fn column_encoders(schema: &Schema, types: &[LogicalType]) -> Result<Vec<ColumnEncoder>> {
-    let Node::Record { fields, .. } = schema.node(schema.resolve(schema.root())) else {
-        return Err(internal("The Avro schema of the file is not a record"));
-    };
-    if fields.len() != types.len() {
-        return Err(internal("The Avro schema does not match the columns"));
-    }
-    types
-        .iter()
-        .zip(fields)
-        .map(|(logical_type, field)| ColumnEncoder::new(logical_type, schema, field.schema))
-        .collect()
 }
 
 fn union_branches(schema: &Schema, node: NodeId, member_count: usize) -> Option<(bool, &[NodeId])> {
@@ -117,6 +117,7 @@ impl ColumnEncoder {
         if logical_type.id()? == LogicalTypeID::Union {
             return Self::union(logical_type, schema, node);
         }
+
         let (nullable, node) = non_null_branch(schema, node);
         let kind = match logical_type.id()? {
             LogicalTypeID::SqlNull => EncoderKind::Null,
@@ -195,6 +196,7 @@ impl EncoderKind {
         if children.len() != fields.len() {
             return Err(schema_mismatch(logical_type));
         }
+
         let encoders = children
             .into_iter()
             .zip(fields)

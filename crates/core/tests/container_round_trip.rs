@@ -41,6 +41,7 @@ fn written_files_parse_back_for_every_codec() {
         let mut file = Vec::new();
         writer.write_header(&mut file, SCHEMA, &metadata);
         let header_len = file.len();
+
         for (count, data) in &blocks {
             writer.write_block(&mut file, *count, data).unwrap();
         }

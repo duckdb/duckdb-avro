@@ -29,6 +29,7 @@ impl TempFile {
         for (count, data) in blocks {
             writer.write_block(&mut out, *count, data).unwrap();
         }
+
         let path =
             std::env::temp_dir().join(format!("avro_core_{name}_{}.avro", std::process::id()));
         std::fs::write(&path, out).unwrap();
@@ -152,6 +153,7 @@ fn projection_skips_nested_fields() -> Result<()> {
         data.write_bytes(b"text");
         data.write_long(row * 10);
     }
+
     let file = TempFile::new("projection", &schema, &[(3, data)]);
     let conn = connect()?;
     let sql = format!("SELECT kept, choice FROM read_avro('{}')", file.path());
@@ -285,6 +287,7 @@ fn block_counts_are_bounded_by_the_data() -> Result<()> {
         }
         data.write_long(1);
         let file = TempFile::new(name, &schema, &[(1, data)]);
+
         for columns in ["*", "a"] {
             let message = read_error(
                 &conn,
@@ -308,6 +311,7 @@ fn schemas_that_expand_too_far_are_errors() -> Result<()> {
             r#"{{"type":"record","name":"R{index}","fields":[{{"name":"a","type":"R{previous}"}},{{"name":"b","type":"R{previous}"}}]}}"#
         ));
     }
+
     let file = TempFile::new("wide_schema", &format!("[{}]", branches.join(",")), &[]);
     let message = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
     assert!(
@@ -323,6 +327,7 @@ fn schemas_that_expand_too_far_are_errors() -> Result<()> {
             r#"{{"type":"record","name":"R{index}","fields":[{{"name":"a","type":"R{previous}"}}]}}"#
         ));
     }
+
     let file = TempFile::new("deep_schema", &format!("[{}]", branches.join(",")), &[]);
     let message = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
     assert!(
@@ -376,6 +381,7 @@ fn unknown_logical_types_are_ignored() -> Result<()> {
 #[test]
 fn known_logical_types_on_other_types_are_errors() -> Result<()> {
     let conn = connect()?;
+
     for (name, field_type, message) in [
         (
             "bytes_date",
@@ -440,6 +446,7 @@ fn known_logical_types_on_other_types_are_errors() -> Result<()> {
 #[test]
 fn invalid_decimals_are_read_as_bytes() -> Result<()> {
     let conn = connect()?;
+
     for (name, attributes, expected) in [
         ("string_precision", r#""precision":"5","scale":2"#, "BLOB"),
         ("no_precision", r#""scale":2"#, "BLOB"),
@@ -992,6 +999,7 @@ fn nulls_and_dropped_map_items_span_chunks() -> Result<()> {
         blocks.push((0, Vec::new()));
         blocks.push((1000, data));
     }
+
     let file = TempFile::new("chunks_with_nulls", &schema, &blocks);
     let conn = connect()?;
     let sql = format!(

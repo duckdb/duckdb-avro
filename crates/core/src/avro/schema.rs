@@ -462,6 +462,7 @@ impl Parser {
         if branches.is_empty() {
             return Err(AvroError::new("Union type must have at least one branch"));
         }
+
         let branches = branches
             .iter()
             .map(|branch| self.parse(branch, namespace))
@@ -490,6 +491,7 @@ impl Parser {
             if !json_field.is_object() {
                 return Err(AvroError::new(format!("Record field {i} must be an array")));
             }
+
             let field_name = member(json_field, "name")
                 .ok_or_else(|| AvroError::new(format!("Record field {i} must have a \"name\"")))?;
             let field_type = member(json_field, "type")
@@ -526,6 +528,7 @@ impl Parser {
         if json_symbols.is_empty() {
             return Err(AvroError::new("Enum type must have at least one symbol"));
         }
+
         let (name, namespace) = self.split_full_name(json, full_name, parent_namespace)?;
         let full_name = qualify_name(&name, namespace.as_deref());
         let id = self.push(Node::Enum {
