@@ -99,22 +99,22 @@ impl DataSourceCallbacks for MetadataSource {
         let count = (state.entries.len() - *offset).min(output.capacity()?);
         let rows = &state.entries[*offset..*offset + count];
         let [keys, values] = output.get_vector_array_mut([0, 1])?;
-        write_texts(keys, rows.iter().map(|(key, _)| key.as_str()))?;
-        write_texts(values, rows.iter().map(|(_, value)| value.as_str()))?;
+        write_strings(keys, rows.iter().map(|(key, _)| key.as_str()))?;
+        write_strings(values, rows.iter().map(|(_, value)| value.as_str()))?;
         *offset += count;
         Ok(())
     }
 }
 
-fn write_texts<'t>(
+fn write_strings<'t>(
     vector: Vector<'_, Unknown>,
-    texts: impl ExactSizeIterator<Item = &'t str>,
+    strings: impl ExactSizeIterator<Item = &'t str>,
 ) -> Result<()> {
     let mut vector = vector.cast::<String>()?;
-    vector.set_size(texts.len())?;
+    vector.set_size(strings.len())?;
     let mut writer = vector.writer()?;
-    for (row, text) in texts.enumerate() {
-        writer.set(row, text)?;
+    for (row, string) in strings.enumerate() {
+        writer.set(row, string)?;
     }
     Ok(())
 }

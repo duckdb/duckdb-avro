@@ -277,7 +277,6 @@ impl ScanState {
         self.fill(output, count)
     }
 
-    // The block being read, or the next one the scan claimed when the last one is done.
     fn current_block(&mut self, file: &AvroFile) -> Result<Option<(BlockInfo, BlockData)>> {
         if let Some(selected) = self.block {
             return Ok(Some(selected));

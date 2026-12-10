@@ -190,7 +190,7 @@ enum LogicalKind {
 impl LogicalKind {
     fn of(node: &Node) -> Option<LogicalKind> {
         // Unknown logical types and invalid decimals are ignored, as the specification asks: the underlying
-        // type is read
+        // type is read.
         let utc = matches!(
             node,
             Node::Long {

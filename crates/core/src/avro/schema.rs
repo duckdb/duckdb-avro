@@ -173,7 +173,7 @@ impl Schema {
             Node::Long {
                 annotation,
                 adjust_to_utc,
-            } => write_long(annotation, *adjust_to_utc, out),
+            } => write_long_node(annotation, *adjust_to_utc, out),
             Node::Float(annotation) => write_primitive("float", annotation, out),
             Node::Double(annotation) => write_primitive("double", annotation, out),
             Node::Bytes(annotation) => {
@@ -331,7 +331,7 @@ fn write_primitive(type_name: &str, annotation: &Annotation, out: &mut String) {
     out.push('}');
 }
 
-fn write_long(annotation: &Annotation, adjust_to_utc: Option<bool>, out: &mut String) {
+fn write_long_node(annotation: &Annotation, adjust_to_utc: Option<bool>, out: &mut String) {
     out.push_str("{\"type\":\"long\"");
     write_logical_type(annotation, out);
     if let Some(adjust_to_utc) = adjust_to_utc {
