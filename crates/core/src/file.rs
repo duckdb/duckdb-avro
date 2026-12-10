@@ -20,6 +20,16 @@ pub struct FileArgument {
     pub options: Vec<(String, Value)>,
 }
 
+impl From<String> for FileArgument {
+    /// A file given by its path alone.
+    fn from(path: String) -> Self {
+        FileArgument {
+            path,
+            options: Vec::new(),
+        }
+    }
+}
+
 impl FileArgument {
     pub fn parse(file: &Value) -> Result<FileArgument> {
         if file.is_null()? {
@@ -28,10 +38,9 @@ impl FileArgument {
         let file_type = file.logical_type()?;
         match file_type.id()? {
             LogicalTypeID::Varchar => {
-                return Ok(FileArgument {
-                    path: file.get::<String>()?.unwrap_or_default(),
-                    options: Vec::new(),
-                });
+                return Ok(FileArgument::from(
+                    file.get::<String>()?.unwrap_or_default(),
+                ));
             }
             LogicalTypeID::Struct => {}
             _ => {

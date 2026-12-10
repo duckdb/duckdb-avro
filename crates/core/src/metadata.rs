@@ -16,6 +16,7 @@ use duckdb_neo::{
     table_function::{BindFunctionHandle, TableFunctionBuilder, TableFunctionCallbacks},
 };
 
+use crate::avro::PrefixError;
 use crate::avro::container::FileInfo;
 use crate::error::binder;
 use crate::file::{FileArgument, read_file};
@@ -61,13 +62,8 @@ impl DataSourceInitGlobalCallbacks for MetadataSource {
         path: &String,
         _info: InitGlobalInfo<'_>,
     ) -> Result<MetadataState> {
-        let file = FileArgument {
-            path: path.clone(),
-            options: Vec::new(),
-        };
-        let buffer = read_file(context, &file)?;
-        let info = FileInfo::parse_header(&buffer)
-            .map_err(|error| error.prefixed("Failed to read Avro file: "))?;
+        let buffer = read_file(context, &FileArgument::from(path.clone()))?;
+        let info = FileInfo::parse_header(&buffer).prefixed("Failed to read Avro file: ")?;
         let entries = info
             .metadata
             .into_iter()

@@ -8,10 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::binary::{Decoder, write_bytes, write_long};
 use super::codec::Codec;
-use super::error::{AvroError, Result};
+use super::error::{AvroError, PrefixError, Result};
 use super::schema::Schema;
 
-pub const MAGIC: [u8; 4] = *b"Obj\x01";
+const MAGIC: [u8; 4] = *b"Obj\x01";
 pub const SYNC_SIZE: usize = 16;
 
 const CODEC_KEY: &str = "avro.codec";
@@ -35,7 +35,7 @@ pub struct FileInfo {
     pub codec: Codec,
     /// The header metadata in file order (including avro.schema and avro.codec).
     pub metadata: Vec<(String, Vec<u8>)>,
-    pub sync: [u8; 16],
+    pub sync: [u8; SYNC_SIZE],
     pub blocks: Vec<BlockInfo>,
 }
 
@@ -57,8 +57,7 @@ impl FileInfo {
             return Err(AvroError::new("Incorrect Avro container file magic number"));
         }
         let mut decoder = Decoder::new(&data[MAGIC.len()..]);
-        let metadata =
-            read_metadata(&mut decoder).map_err(|e| e.prefixed("Cannot read file header: "))?;
+        let metadata = read_metadata(&mut decoder).prefixed("Cannot read file header: ")?;
 
         let codec = match metadata_value(&metadata, CODEC_KEY) {
             None => Codec::Null,
@@ -73,8 +72,7 @@ impl FileInfo {
         };
         let schema_json = metadata_value(&metadata, SCHEMA_KEY)
             .ok_or_else(|| AvroError::new("File header doesn't contain a schema"))?;
-        let schema = Schema::parse_lenient(schema_json)
-            .map_err(|e| e.prefixed("Cannot parse file header: "))?;
+        let schema = Schema::parse_lenient(schema_json).prefixed("Cannot parse file header: ")?;
 
         let mut sync = [0u8; SYNC_SIZE];
         sync.copy_from_slice(decoder.read_fixed(SYNC_SIZE)?);
@@ -104,9 +102,7 @@ impl FileInfo {
             .ok_or_else(|| {
                 AvroError::new("Avro file block exceeds memory buffer").prefixed(prefix)
             })?;
-        self.codec
-            .decode(compressed, scratch)
-            .map_err(|e| e.prefixed(prefix))
+        self.codec.decode(compressed, scratch).prefixed(prefix)
     }
 }
 
@@ -123,20 +119,20 @@ fn read_metadata(decoder: &mut Decoder) -> Result<Vec<(String, Vec<u8>)>> {
     loop {
         let count = decoder
             .read_long()
-            .map_err(|e| e.prefixed("Cannot read map block count: "))?;
+            .prefixed("Cannot read map block count: ")?;
         if count == 0 {
             return Ok(metadata);
         }
         if count < 0 {
             decoder
                 .read_long()
-                .map_err(|e| e.prefixed("Cannot read map block size: "))?;
+                .prefixed("Cannot read map block size: ")?;
         }
         for _ in 0..count.unsigned_abs() {
-            let key = read_key(decoder).map_err(|e| e.prefixed("Cannot read map key: "))?;
+            let key = read_key(decoder).prefixed("Cannot read map key: ")?;
             let value = decoder
                 .read_bytes()
-                .map_err(|e| e.prefixed("Cannot read bytes value: "))?
+                .prefixed("Cannot read bytes value: ")?
                 .to_vec();
             match positions.get(&key) {
                 Some(&position) => metadata[position].1 = value,
@@ -152,7 +148,7 @@ fn read_metadata(decoder: &mut Decoder) -> Result<Vec<(String, Vec<u8>)>> {
 fn read_key(decoder: &mut Decoder) -> Result<String> {
     let len = decoder
         .read_long()
-        .map_err(|e| e.prefixed("Cannot read string length: "))?;
+        .prefixed("Cannot read string length: ")?;
     let len = usize::try_from(len).map_err(|_| AvroError::new("Invalid string value length"))?;
     let bytes = decoder.read_fixed(len)?;
     // Keys are C strings in avro-c, so they end at the first NUL.
@@ -169,10 +165,10 @@ fn index_blocks(
     while !decoder.is_empty() {
         let count = decoder
             .read_long()
-            .map_err(|e| e.prefixed("Cannot index file block count: "))?;
+            .prefixed("Cannot index file block count: ")?;
         let size = decoder
             .read_long()
-            .map_err(|e| e.prefixed("Cannot index file block size: "))?;
+            .prefixed("Cannot index file block size: ")?;
         if count < 0 || size < 0 {
             return Err(AvroError::new("Invalid Avro file block count or size"));
         }
@@ -184,7 +180,7 @@ fn index_blocks(
         decoder.skip(size)?;
         let block_sync = decoder
             .read_fixed(SYNC_SIZE)
-            .map_err(|e| e.prefixed("Cannot index file block sync: "))?;
+            .prefixed("Cannot index file block sync: ")?;
         if block_sync != sync {
             return Err(AvroError::new("Incorrect sync bytes"));
         }
@@ -203,7 +199,7 @@ pub fn write_header(
     schema_json: &str,
     codec: Codec,
     metadata: &[(String, String)],
-    sync: &[u8; 16],
+    sync: &[u8; SYNC_SIZE],
 ) {
     out.extend_from_slice(&MAGIC);
     write_long(out, metadata.len() as i64 + 2);
@@ -225,7 +221,7 @@ pub fn write_block(
     object_count: u64,
     data: &[u8],
     codec: Codec,
-    sync: &[u8; 16],
+    sync: &[u8; SYNC_SIZE],
     scratch: &mut Vec<u8>,
 ) -> Result<()> {
     let count = i64::try_from(object_count)
@@ -244,7 +240,7 @@ pub fn write_block(
 }
 
 /// A sync marker that differs between files.
-pub fn generate_sync() -> [u8; 16] {
+pub fn generate_sync() -> [u8; SYNC_SIZE] {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -270,7 +266,7 @@ mod tests {
 
     const SCHEMA: &str =
         r#"{"type":"record","name":"root","fields":[{"name":"a","type":["null",{"type":"int"}]}]}"#;
-    const SYNC: [u8; 16] = *b"0123456789abcdef";
+    const SYNC: [u8; SYNC_SIZE] = *b"0123456789abcdef";
 
     fn header(metadata: &[u8]) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
@@ -579,6 +575,6 @@ mod tests {
         let a = generate_sync();
         let b = generate_sync();
         assert_ne!(a, b);
-        assert_ne!(a, [0; 16]);
+        assert_ne!(a, [0; SYNC_SIZE]);
     }
 }

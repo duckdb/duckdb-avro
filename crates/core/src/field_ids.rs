@@ -9,13 +9,11 @@ use duckdb_neo::{
     value::Value,
 };
 
-use crate::copy::schema::type_param;
+use crate::copy::schema::{param_type, type_param};
 use crate::error::{binder, internal, invalid_input};
 
-/// The key of a `FIELD_IDS` struct that sets the id of the field itself.
-pub const DUCKDB_FIELD_ID: &str = "__duckdb_field_id";
-/// The key of a `FIELD_IDS` struct that sets whether the field is nullable.
-pub const DUCKDB_NULLABLE_ID: &str = "__duckdb_nullable";
+const DUCKDB_FIELD_ID: &str = "__duckdb_field_id";
+const DUCKDB_NULLABLE_ID: &str = "__duckdb_nullable";
 
 /// The field id of one column or nested field, and those of its children.
 #[derive(Debug)]
@@ -99,10 +97,7 @@ fn child_name_to_type(logical_type: &LogicalType) -> Result<Vec<(String, Logical
                         "Cannot have column named \"{DUCKDB_FIELD_ID}\" with FIELD_IDS"
                     )));
                 }
-                let child_type = value
-                    .get::<LogicalType>()?
-                    .ok_or_else(|| internal("Type parameter is not a type"))?;
-                result.push((name.to_ascii_lowercase(), child_type));
+                result.push((name.to_ascii_lowercase(), param_type(&value)?));
             }
             Ok(result)
         }

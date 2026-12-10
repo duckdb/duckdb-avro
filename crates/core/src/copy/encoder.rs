@@ -19,6 +19,7 @@ use crate::avro::binary::{
 };
 use crate::avro::schema::{Node, NodeId, Schema};
 use crate::error::{internal, invalid_input};
+use crate::types::{DecimalStorage, EnumIndexWidth};
 
 #[derive(Debug)]
 enum EncoderKind {
@@ -50,25 +51,6 @@ enum EncoderKind {
     },
     Enum(EnumIndexWidth),
     Union(Vec<ColumnEncoder>),
-}
-
-#[derive(Debug, Clone, Copy)]
-enum EnumIndexWidth {
-    U8,
-    U16,
-    U32,
-}
-
-impl EnumIndexWidth {
-    fn for_symbol_count(count: usize) -> Self {
-        if count <= usize::from(u8::MAX) {
-            Self::U8
-        } else if count <= usize::from(u16::MAX) {
-            Self::U16
-        } else {
-            Self::U32
-        }
-    }
 }
 
 /// How the values of one column (or nested field) are encoded: its Avro type is nullable when it is the union
@@ -394,12 +376,15 @@ impl<'a> ColumnReader<'a> {
             EncoderKind::TimestampTz => Values::TimestampTz(reader(vector)?),
             EncoderKind::TimestampTzNs => Values::TimestampTzNs(reader(vector)?),
             EncoderKind::Uuid => Values::Uuid(reader(vector)?),
-            EncoderKind::Decimal { width, size } => match width {
-                ..=4 => Values::ShortDecimal(reader(vector)?, *size),
-                5..=9 => Values::WordDecimal(reader(vector)?, *size),
-                10..=18 => Values::LongDecimal(reader(vector)?, *size),
-                _ => Values::HugeDecimal(reader(vector)?, *size),
-            },
+            // The width is at most 38 here: wider DECIMALs have no fixed size
+            EncoderKind::Decimal { width, size } => {
+                match DecimalStorage::for_width(*width).unwrap_or(DecimalStorage::Huge) {
+                    DecimalStorage::Short => Values::ShortDecimal(reader(vector)?, *size),
+                    DecimalStorage::Word => Values::WordDecimal(reader(vector)?, *size),
+                    DecimalStorage::Long => Values::LongDecimal(reader(vector)?, *size),
+                    DecimalStorage::Huge => Values::HugeDecimal(reader(vector)?, *size),
+                }
+            }
             EncoderKind::Struct(fields) => Values::Struct {
                 rows: reader(vector)?,
                 fields: fields

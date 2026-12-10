@@ -1,4 +1,4 @@
-use super::error::{AvroError, Result};
+use super::error::{AvroError, PrefixError, Result};
 
 const MAX_VARINT_BYTES: usize = 10;
 
@@ -90,9 +90,7 @@ impl<'a> Decoder<'a> {
 
     /// Reads a long length followed by that many bytes (also used for strings).
     pub fn read_bytes(&mut self) -> Result<&'a [u8]> {
-        let len = self
-            .read_long()
-            .map_err(|e| e.prefixed("Cannot read bytes length: "))?;
+        let len = self.read_long().prefixed("Cannot read bytes length: ")?;
         let len = usize::try_from(len).map_err(|_| AvroError::new("Invalid bytes value length"))?;
         self.read_fixed(len)
     }
@@ -152,13 +150,6 @@ pub fn write_bytes(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
-/// The number of bytes `write_long` emits for `value`.
-pub fn long_size(value: i64) -> usize {
-    let n = ((value << 1) ^ (value >> 63)) as u64;
-    let bits = 64 - n.leading_zeros() as usize;
-    bits.div_ceil(7).max(1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,7 +195,6 @@ mod tests {
         ];
         for value in values {
             let bytes = encoded(value);
-            assert_eq!(long_size(value), bytes.len(), "{value}");
             let mut decoder = Decoder::new(&bytes);
             assert_eq!(decoder.read_long().unwrap(), value);
             assert!(decoder.is_empty());

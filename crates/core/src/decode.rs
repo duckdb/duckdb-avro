@@ -10,35 +10,39 @@ use duckdb_neo::{
     Result,
     logical_type::LogicalTypeID,
     types::{
-        BlobValue, EnumIndex, EnumStorage as IndexStorage, HugeDecimal, IntervalValue, List,
-        ListIndex, Map, UncheckedString, UuidValueRaw,
+        BlobValue, EnumIndex, EnumStorage, HugeDecimal, IntervalValue, List, ListIndex, Map,
+        UncheckedString, UuidValueRaw,
     },
     vector::{ChildVector, NativeElement, PlainNative, Unknown, Vector, VectorWriter},
 };
 
 use crate::avro::binary::Decoder;
-use crate::avro::{AvroError, Result as AvroResult};
+use crate::avro::{AvroError, PrefixError, Result as AvroResult};
 use crate::error::{internal, invalid_input, not_implemented, out_of_range};
-use crate::types::{AvroKind, AvroType, Conversion};
+use crate::types::{AvroKind, AvroType, Conversion, DecimalStorage, EnumIndexWidth};
 
 const MICROS_PER_MSEC: i64 = 1000;
 const MAX_TIME_MILLIS: i64 = 86_400_000;
 const MAX_TIME_MICROS: i64 = 86_400_000_000;
 const MAP_HASH_THRESHOLD: usize = 16;
 
-fn prefixed<T>(result: AvroResult<T>, prefix: &str) -> AvroResult<T> {
-    result.map_err(|error| error.prefixed(prefix))
-}
-
 fn read_integer(decoder: &mut Decoder<'_>, kind: AvroKind) -> AvroResult<i64> {
     match kind {
-        AvroKind::Int => prefixed(decoder.read_int(), "Cannot read int value: ").map(i64::from),
-        _ => prefixed(decoder.read_long(), "Cannot read long value: "),
+        AvroKind::Int => decoder
+            .read_int()
+            .prefixed("Cannot read int value: ")
+            .map(i64::from),
+        _ => decoder.read_long().prefixed("Cannot read long value: "),
     }
 }
 
-fn read_union_branch(decoder: &mut Decoder<'_>, branch_count: usize) -> AvroResult<usize> {
-    let discriminant = prefixed(decoder.read_long(), "Cannot read union discriminant: ")?;
+pub(crate) fn read_union_branch(
+    decoder: &mut Decoder<'_>,
+    branch_count: usize,
+) -> AvroResult<usize> {
+    let discriminant = decoder
+        .read_long()
+        .prefixed("Cannot read union discriminant: ")?;
     usize::try_from(discriminant)
         .ok()
         .filter(|branch| *branch < branch_count)
@@ -73,12 +77,12 @@ fn read_block_count(
     item_size: usize,
     items: &mut u64,
 ) -> AvroResult<u64> {
-    let count = prefixed(decoder.read_long(), messages.count)?;
+    let count = decoder.read_long().prefixed(messages.count)?;
     if count < 0 {
         if count == i64::MIN {
             return Err(AvroError::new("Avro block count overflow"));
         }
-        prefixed(decoder.read_long(), messages.size)?;
+        decoder.read_long().prefixed(messages.size)?;
     }
     let count = count.unsigned_abs();
     *items = items.saturating_add(count);
@@ -167,10 +171,6 @@ fn parse_uuid(text: &[u8]) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-fn uuid_value(bytes: [u8; 16]) -> UuidValueRaw {
-    UuidValueRaw::from_bytes(bytes)
-}
-
 // Keeps the lowest 128 bits of wider integers, like the C++ implementation did.
 fn read_big_endian(bytes: &[u8]) -> i128 {
     let negative = bytes.first().is_some_and(|byte| byte & 0x80 != 0);
@@ -182,21 +182,6 @@ fn read_big_endian(bytes: &[u8]) -> i128 {
 
 fn invalid_string() -> duckdb_neo::Error {
     invalid_input("Avro file contains invalid unicode string")
-}
-
-#[derive(Debug, Clone, Copy)]
-enum DecimalStorage {
-    Short,
-    Word,
-    Long,
-    Huge,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum EnumStorage {
-    U8,
-    U16,
-    U32,
 }
 
 #[derive(Debug)]
@@ -226,7 +211,7 @@ enum Data {
     },
     Enum {
         size: usize,
-        storage: EnumStorage,
+        storage: EnumIndexWidth,
         values: Vec<u32>,
     },
     Struct(Vec<Column>),
@@ -340,13 +325,8 @@ impl Column {
             LogicalTypeID::Uuid => Data::Uuid(Vec::new()),
             LogicalTypeID::Interval => Data::Interval(Vec::new()),
             LogicalTypeID::Decimal => Data::Decimal {
-                storage: match avro_type.decimal_width {
-                    0..=4 => DecimalStorage::Short,
-                    5..=9 => DecimalStorage::Word,
-                    10..=18 => DecimalStorage::Long,
-                    19..=38 => DecimalStorage::Huge,
-                    _ => return Err(not_implemented("Unsupported decimal physical type")),
-                },
+                storage: DecimalStorage::for_width(u32::from(avro_type.decimal_width))
+                    .ok_or_else(|| not_implemented("Unsupported decimal physical type"))?,
                 values: Vec::new(),
             },
             LogicalTypeID::Blob => {
@@ -368,13 +348,7 @@ impl Column {
                 let size = avro_type.enum_symbols.len();
                 Data::Enum {
                     size,
-                    storage: if size <= usize::from(u8::MAX) {
-                        EnumStorage::U8
-                    } else if size <= usize::from(u16::MAX) {
-                        EnumStorage::U16
-                    } else {
-                        EnumStorage::U32
-                    },
+                    storage: EnumIndexWidth::for_symbol_count(size),
                     values: Vec::new(),
                 }
             }
@@ -445,16 +419,11 @@ impl Column {
         })
     }
 
-    /// The number of rows decoded.
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         match &self.data {
             Data::Collapsed { child, .. } => child.len(),
             _ => self.len,
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Drops every decoded row, keeping the allocations.
@@ -545,21 +514,23 @@ impl Column {
                     values,
                 },
                 AvroKind::Long,
-            ) => values.push(prefixed(decoder.read_long(), "Cannot read long value: ")?),
+            ) => values.push(decoder.read_long().prefixed("Cannot read long value: ")?),
             (Data::Int(values), AvroKind::Int) => {
-                values.push(prefixed(decoder.read_int(), "Cannot read int value: ")?)
+                values.push(decoder.read_int().prefixed("Cannot read int value: ")?)
             }
-            (Data::Double(values), _) => values.push(prefixed(
-                decoder.read_double(),
-                "Cannot read double value: ",
-            )?),
+            (Data::Double(values), _) => values.push(
+                decoder
+                    .read_double()
+                    .prefixed("Cannot read double value: ")?,
+            ),
             (Data::Float(values), _) => {
-                values.push(prefixed(decoder.read_float(), "Cannot read float value: ")?)
+                values.push(decoder.read_float().prefixed("Cannot read float value: ")?)
             }
-            (Data::Boolean(values), _) => values.push(prefixed(
-                decoder.read_boolean(),
-                "Cannot read boolean value: ",
-            )?),
+            (Data::Boolean(values), _) => values.push(
+                decoder
+                    .read_boolean()
+                    .prefixed("Cannot read boolean value: ")?,
+            ),
             _ => return self.read_other(decoder),
         }
         self.len += 1;
@@ -579,10 +550,11 @@ impl Column {
                 self.len += 1;
                 return Ok(());
             }
-            Data::Boolean(values) => values.push(prefixed(
-                decoder.read_boolean(),
-                "Cannot read boolean value: ",
-            )?),
+            Data::Boolean(values) => values.push(
+                decoder
+                    .read_boolean()
+                    .prefixed("Cannot read boolean value: ")?,
+            ),
             Data::Int(values) => {
                 let value = read_integer(decoder, kind)?;
                 values.push(
@@ -600,15 +572,18 @@ impl Column {
                 });
             }
             Data::Float(values) => {
-                values.push(prefixed(decoder.read_float(), "Cannot read float value: ")?)
+                values.push(decoder.read_float().prefixed("Cannot read float value: ")?)
             }
-            Data::Double(values) => values.push(prefixed(
-                decoder.read_double(),
-                "Cannot read double value: ",
-            )?),
+            Data::Double(values) => values.push(
+                decoder
+                    .read_double()
+                    .prefixed("Cannot read double value: ")?,
+            ),
             Data::Uuid(values) => {
                 let bytes = if kind == AvroKind::String {
-                    let text = prefixed(decoder.read_bytes(), "Cannot read string value: ")?;
+                    let text = decoder
+                        .read_bytes()
+                        .prefixed("Cannot read string value: ")?;
                     parse_uuid(text).ok_or_else(|| {
                         invalid_input(format!(
                             "Avro uuid string '{}' is not a UUID",
@@ -616,21 +591,27 @@ impl Column {
                         ))
                     })?
                 } else {
-                    prefixed(decoder.read_fixed(16), "Cannot read fixed value: ")?
+                    decoder
+                        .read_fixed(16)
+                        .prefixed("Cannot read fixed value: ")?
                         .try_into()
                         .map_err(|_| internal("UUID is not 16 bytes"))?
                 };
-                values.push(uuid_value(bytes));
+                values.push(UuidValueRaw::from_bytes(bytes));
             }
             Data::Interval(values) => {
-                let bytes = prefixed(decoder.read_fixed(12), "Cannot read fixed value: ")?;
+                let bytes = decoder
+                    .read_fixed(12)
+                    .prefixed("Cannot read fixed value: ")?;
                 values.push(duration_to_interval(bytes)?);
             }
             Data::Decimal { values, .. } => {
                 let bytes = if kind == AvroKind::Fixed {
-                    prefixed(decoder.read_fixed(fixed_size), "Cannot read fixed value: ")?
+                    decoder
+                        .read_fixed(fixed_size)
+                        .prefixed("Cannot read fixed value: ")?
                 } else {
-                    prefixed(decoder.read_bytes(), "Cannot read bytes value: ")?
+                    decoder.read_bytes().prefixed("Cannot read bytes value: ")?
                 };
                 values.push(read_big_endian(bytes));
             }
@@ -640,13 +621,13 @@ impl Column {
                 ranges,
             } => {
                 let bytes = match kind {
-                    AvroKind::Fixed => {
-                        prefixed(decoder.read_fixed(fixed_size), "Cannot read fixed value: ")?
-                    }
-                    AvroKind::String => {
-                        prefixed(decoder.read_bytes(), "Cannot read string value: ")?
-                    }
-                    _ => prefixed(decoder.read_bytes(), "Cannot read bytes value: ")?,
+                    AvroKind::Fixed => decoder
+                        .read_fixed(fixed_size)
+                        .prefixed("Cannot read fixed value: ")?,
+                    AvroKind::String => decoder
+                        .read_bytes()
+                        .prefixed("Cannot read string value: ")?,
+                    _ => decoder.read_bytes().prefixed("Cannot read bytes value: ")?,
                 };
                 if *varchar && std::str::from_utf8(bytes).is_err() {
                     return Err(invalid_string());
@@ -655,7 +636,7 @@ impl Column {
                 data.extend_from_slice(bytes);
             }
             Data::Enum { size, values, .. } => {
-                let value = prefixed(decoder.read_long(), "Cannot read enum value: ")? as i32;
+                let value = decoder.read_long().prefixed("Cannot read enum value: ")? as i32;
                 let value = usize::try_from(value)
                     .ok()
                     .filter(|value| value < size)
@@ -849,7 +830,7 @@ fn read_map(
             return Ok(());
         }
         for _ in 0..count {
-            let raw_key = prefixed(decoder.read_bytes(), "Cannot read map key: ")?;
+            let raw_key = decoder.read_bytes().prefixed("Cannot read map key: ")?;
             // Keys are C strings to avro-c, which ends them at the first NUL
             let key = raw_key.split(|byte| *byte == 0).next().unwrap_or_default();
             if std::str::from_utf8(key).is_err() {
@@ -891,23 +872,24 @@ pub fn skip(avro_type: &AvroType, decoder: &mut Decoder<'_>) -> Result<()> {
     match avro_type.kind {
         AvroKind::Null => {}
         AvroKind::Boolean => {
-            prefixed(decoder.read_boolean(), "Cannot read boolean value: ")?;
+            decoder
+                .read_boolean()
+                .prefixed("Cannot read boolean value: ")?;
         }
         AvroKind::Int => {
-            prefixed(decoder.read_int(), "Cannot read int value: ")?;
+            decoder.read_int().prefixed("Cannot read int value: ")?;
         }
         AvroKind::Long | AvroKind::Enum => {
-            prefixed(decoder.read_long(), "Cannot read long value: ")?;
+            decoder.read_long().prefixed("Cannot read long value: ")?;
         }
         AvroKind::Float => decoder.skip(4)?,
         AvroKind::Double => decoder.skip(8)?,
         AvroKind::Bytes | AvroKind::String => {
-            prefixed(decoder.read_bytes(), "Cannot read bytes value: ")?;
+            decoder.read_bytes().prefixed("Cannot read bytes value: ")?;
         }
-        AvroKind::Fixed => prefixed(
-            decoder.skip(avro_type.fixed_size),
-            "Cannot read fixed value: ",
-        )?,
+        AvroKind::Fixed => decoder
+            .skip(avro_type.fixed_size)
+            .prefixed("Cannot read fixed value: ")?,
         AvroKind::Record => {
             for (_, child) in &avro_type.children {
                 skip(child, decoder)?;
@@ -935,7 +917,7 @@ pub fn skip(avro_type: &AvroType, decoder: &mut Decoder<'_>) -> Result<()> {
                     break;
                 }
                 for _ in 0..count {
-                    prefixed(decoder.read_bytes(), "Cannot read map key: ")?;
+                    decoder.read_bytes().prefixed("Cannot read map key: ")?;
                     skip(value, decoder)?;
                 }
             }
@@ -988,7 +970,7 @@ fn write_values<E: NativeElement, T: PlainNative>(
     write_validity(writer, validity)
 }
 
-fn write_indices<T: IndexStorage>(
+fn write_indices<T: EnumStorage>(
     writer: &mut VectorWriter<'_, EnumIndex<T>>,
     values: &[u32],
     index: impl Fn(u32) -> T,
@@ -1053,19 +1035,19 @@ macro_rules! fill_vector {
                 Data::Enum {
                     storage, values, ..
                 } => match storage {
-                    EnumStorage::U8 => write_indices(
+                    EnumIndexWidth::U8 => write_indices(
                         &mut vector.cast::<EnumIndex<u8>>()?.writer()?,
                         values,
                         |v| v as u8,
                         validity,
                     )?,
-                    EnumStorage::U16 => write_indices(
+                    EnumIndexWidth::U16 => write_indices(
                         &mut vector.cast::<EnumIndex<u16>>()?.writer()?,
                         values,
                         |v| v as u16,
                         validity,
                     )?,
-                    EnumStorage::U32 => write_indices(
+                    EnumIndexWidth::U32 => write_indices(
                         &mut vector.cast::<EnumIndex<u32>>()?.writer()?,
                         values,
                         |v| v,

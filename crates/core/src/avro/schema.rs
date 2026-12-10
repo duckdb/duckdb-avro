@@ -88,6 +88,24 @@ pub enum Node {
     },
 }
 
+impl Node {
+    /// The name and namespace of a named type: a record, enum or fixed.
+    pub fn name_and_namespace(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Node::Record {
+                name, namespace, ..
+            }
+            | Node::Enum {
+                name, namespace, ..
+            }
+            | Node::Fixed {
+                name, namespace, ..
+            } => Some((name, namespace.as_deref())),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
@@ -272,18 +290,9 @@ impl Schema {
                 out.push(']');
             }
             Node::Link { target } => {
-                let (name, namespace) = match &self.nodes[*target] {
-                    Node::Record {
-                        name, namespace, ..
-                    }
-                    | Node::Enum {
-                        name, namespace, ..
-                    }
-                    | Node::Fixed {
-                        name, namespace, ..
-                    } => (name.as_str(), namespace.as_deref()),
-                    _ => ("", None),
-                };
+                let (name, namespace) = self.nodes[*target]
+                    .name_and_namespace()
+                    .unwrap_or(("", None));
                 match namespace {
                     Some(namespace) if Some(namespace) != parent_namespace => {
                         write_string(&format!("{namespace}.{name}"), out)
@@ -499,7 +508,7 @@ impl Parser {
                     "Invalid field name in avro_schema_record_field_append",
                 ));
             };
-            if self.strict && !is_avro_id(field_name) {
+            if self.strict && !is_avro_identifier(field_name) {
                 return Err(AvroError::new("Invalid Avro identifier"));
             }
             fields.push(Field {
@@ -547,7 +556,7 @@ impl Parser {
     }
 
     fn parse_fixed(&mut self, json: &Value, parent_namespace: Option<&str>) -> Result<NodeId> {
-        let Some(size) = member(json, "size").and_then(Value::as_i64) else {
+        let Some(size) = integer_member(json, "size") else {
             return Err(AvroError::new("Fixed type must have a \"size\""));
         };
         let Some(Value::String(full_name)) = member(json, "name") else {
@@ -592,7 +601,7 @@ impl Parser {
             (full_name, parent_namespace)
         };
         let valid = if self.strict {
-            is_avro_id(name)
+            is_avro_identifier(name)
         } else {
             !name.is_empty()
         };
@@ -612,7 +621,7 @@ fn string_member(json: &Value, key: &str) -> Option<String> {
 }
 
 fn id_member(json: &Value, key: &str) -> Option<i32> {
-    let id = member(json, key).and_then(Value::as_i64)? as i32;
+    let id = integer_member(json, key)? as i32;
     (id != i32::MAX).then_some(id)
 }
 
@@ -627,7 +636,8 @@ fn qualify_name(name: &str, namespace: Option<&str>) -> String {
     }
 }
 
-fn is_avro_id(name: &str) -> bool {
+/// Whether `name` matches `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn is_avro_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()

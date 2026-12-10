@@ -6,9 +6,11 @@ use duckdb_neo::{
     Result,
     logical_type::{LogicalType, LogicalTypeID},
     types::DecimalSignature,
+    value::Value,
 };
 use serde_json::{Map, Value as Json, json};
 
+use crate::avro::schema::is_avro_identifier;
 use crate::error::{binder, internal, invalid_input, not_implemented};
 use crate::field_ids::{ChildFieldIds, FieldId};
 
@@ -34,29 +36,29 @@ pub fn decimal_fixed_size(width: u32) -> Result<usize> {
         })
 }
 
-/// The type of the `index`th parameter of a LIST, MAP or STRUCT type.
-pub fn type_param(logical_type: &LogicalType, index: usize) -> Result<LogicalType> {
-    logical_type
-        .get_param(index)?
-        .1
+/// The type a parameter of a nested type holds.
+pub fn param_type(value: &Value) -> Result<LogicalType> {
+    value
         .get::<LogicalType>()?
         .ok_or_else(|| internal("Type parameter is not a type"))
+}
+
+/// The type of the `index`th parameter of a LIST, MAP or STRUCT type.
+pub fn type_param(logical_type: &LogicalType, index: usize) -> Result<LogicalType> {
+    param_type(&logical_type.get_param(index)?.1)
 }
 
 /// The field names and types of a STRUCT type, or the member names and types of a UNION type.
 pub fn struct_children(logical_type: &LogicalType) -> Result<Vec<(String, LogicalType)>> {
     let mut children = Vec::new();
     for (name, value) in logical_type.get_params()? {
-        let child_type = value
-            .get::<LogicalType>()?
-            .ok_or_else(|| internal("Type parameter is not a type"))?;
-        children.push((name, child_type));
+        children.push((name, param_type(&value)?));
     }
     Ok(children)
 }
 
-/// The symbols of an ENUM type, in dictionary order.
-pub fn enum_symbols(logical_type: &LogicalType) -> Result<Vec<String>> {
+// The symbols of an ENUM type, in dictionary order.
+fn enum_symbols(logical_type: &LogicalType) -> Result<Vec<String>> {
     let mut symbols = Vec::new();
     for (_, value) in logical_type.get_params()? {
         symbols.push(
@@ -116,14 +118,9 @@ fn is_named(id: LogicalTypeID) -> bool {
     )
 }
 
-fn is_avro_identifier(name: &str) -> bool {
-    name.bytes()
-        .enumerate()
-        .all(|(index, c)| c.is_ascii_alphabetic() || c == b'_' || (index > 0 && c.is_ascii_digit()))
-}
-
+// An empty name passes here; parsing the generated schema rejects it.
 fn verify_avro_name(name: &str) -> Result<()> {
-    if !is_avro_identifier(name) {
+    if !name.is_empty() && !is_avro_identifier(name) {
         return Err(invalid_input(format!(
             "'{name}' is not a valid Avro identifier\nThe identifier has to match the regex: [A-Za-z_][A-Za-z0-9_]*"
         )));
@@ -132,7 +129,7 @@ fn verify_avro_name(name: &str) -> Result<()> {
 }
 
 fn verify_enum_symbol(symbol: &str) -> Result<()> {
-    if symbol.is_empty() || !is_avro_identifier(symbol) {
+    if !is_avro_identifier(symbol) {
         return Err(invalid_input(format!(
             "'{symbol}' is not a valid Avro enum symbol\nThe symbol has to match the regex: [A-Za-z_][A-Za-z0-9_]*"
         )));
@@ -187,16 +184,10 @@ impl<'a> SchemaGenerator<'a> {
         verify_avro_name(&root_name)?;
         self.named_schemas.insert(root_name.clone());
         let field_ids = std::mem::take(&mut self.field_ids);
-        let mut field_names = HashMap::new();
-        let mut fields = Vec::with_capacity(self.names.len());
-        for (name, logical_type) in self.names.iter().zip(self.types) {
-            fields.push(self.struct_field(
-                name,
-                logical_type,
-                field_ids.find(name),
-                &mut field_names,
-            )?);
-        }
+        let columns = self.names.iter().zip(self.types);
+        let fields = self.record_fields(
+            columns.map(|(name, logical_type)| (name.as_str(), logical_type, field_ids.find(name))),
+        )?;
         let root = json!({"type": "record", "name": root_name, "fields": fields});
         Ok(root.to_string())
     }
@@ -242,24 +233,31 @@ impl<'a> SchemaGenerator<'a> {
         field_id: Option<&FieldId>,
         preset_name: Option<&str>,
     ) -> Result<Json> {
-        let mut field_names = HashMap::new();
-        let mut fields = Vec::with_capacity(children.len());
-        for (name, child_type) in children {
-            if name == EMPTY_STRUCT_MARKER {
-                continue;
-            }
-            fields.push(self.struct_field(
-                name,
-                child_type,
-                child_field_id(field_id, name),
-                &mut field_names,
-            )?);
-        }
+        let fields = self.record_fields(
+            children
+                .iter()
+                .filter(|(name, _)| name != EMPTY_STRUCT_MARKER)
+                .map(|(name, child_type)| {
+                    (name.as_str(), child_type, child_field_id(field_id, name))
+                }),
+        )?;
         let mut object = Map::new();
         object.insert("type".to_owned(), Json::from("record"));
         object.insert("fields".to_owned(), Json::from(fields));
         self.set_name(&mut object, "record", preset_name)?;
         Ok(Json::Object(object))
+    }
+
+    fn record_fields<'f>(
+        &mut self,
+        fields: impl Iterator<Item = (&'f str, &'f LogicalType, Option<&'f FieldId>)>,
+    ) -> Result<Vec<Json>> {
+        let mut field_names = HashMap::new();
+        let mut result = Vec::new();
+        for (name, logical_type, field_id) in fields {
+            result.push(self.struct_field(name, logical_type, field_id, &mut field_names)?);
+        }
+        Ok(result)
     }
 
     fn union(&mut self, logical_type: &LogicalType, field_id: Option<&FieldId>) -> Result<Json> {

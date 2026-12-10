@@ -48,6 +48,48 @@ pub enum Conversion {
     Duration,
 }
 
+/// The integer DuckDB stores the values of a DECIMAL in, which its width picks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DecimalStorage {
+    Short,
+    Word,
+    Long,
+    Huge,
+}
+
+impl DecimalStorage {
+    /// `None` for widths beyond the widest DECIMAL.
+    pub(crate) fn for_width(width: u32) -> Option<Self> {
+        match width {
+            0..=4 => Some(Self::Short),
+            5..=9 => Some(Self::Word),
+            10..=18 => Some(Self::Long),
+            19..=38 => Some(Self::Huge),
+            _ => None,
+        }
+    }
+}
+
+/// The integer DuckDB stores the dictionary indices of an ENUM in, which its symbol count picks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EnumIndexWidth {
+    U8,
+    U16,
+    U32,
+}
+
+impl EnumIndexWidth {
+    pub(crate) fn for_symbol_count(count: usize) -> Self {
+        if count <= usize::from(u8::MAX) {
+            Self::U8
+        } else if count <= usize::from(u16::MAX) {
+            Self::U16
+        } else {
+            Self::U32
+        }
+    }
+}
+
 /// An Avro schema node, together with the DuckDB type it is read as.
 #[derive(Debug, Clone)]
 pub struct AvroType {
@@ -112,10 +154,6 @@ impl AvroColumn {
             children: Vec::new(),
             field_id: None,
         }
-    }
-
-    fn type_id(&self) -> Result<LogicalTypeID> {
-        self.logical_type.id()
     }
 }
 
@@ -468,8 +506,8 @@ fn transform_kind(schema: &Schema, id: NodeId, state: &mut TransformState) -> Re
     })
 }
 
-/// The SQLNULL type, which the type constructors do not create.
-pub fn null_type(context: &Context) -> Result<LogicalType> {
+// The SQLNULL type, which the type constructors do not create.
+fn null_type(context: &Context) -> Result<LogicalType> {
     LogicalType::from_text(context, "\"NULL\"")
 }
 
@@ -565,7 +603,9 @@ pub fn transform_avro_type(
                     result.children.push(element);
                     return Ok(with_field_id(result, avro_type));
                 }
-                if element.type_id()? != LogicalTypeID::Struct || element.children.len() != 2 {
+                if element.logical_type.id()? != LogicalTypeID::Struct
+                    || element.children.len() != 2
+                {
                     return Err(invalid_input(
                         "Avro array with logical type 'map' must contain key/value records",
                     ));

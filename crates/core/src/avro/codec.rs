@@ -8,8 +8,8 @@ const BZIP2_LEVEL: u32 = 9;
 const DEFLATE_LEVEL: u32 = 6;
 const INITIAL_OUTPUT_SIZE: usize = 16 * 1024;
 
-/// The largest size a block may decompress to: the largest block Avro's Java implementation can hold.
-pub const MAX_BLOCK_SIZE: usize = i32::MAX as usize;
+// The largest size a block may decompress to: the largest block Avro's Java implementation can hold.
+const MAX_BLOCK_SIZE: usize = i32::MAX as usize;
 
 /// A block compression codec of an object container file (`avro.codec`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

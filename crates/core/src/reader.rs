@@ -36,7 +36,7 @@ use duckdb_neo::{
 use crate::avro::binary::Decoder;
 use crate::avro::codec::Codec;
 use crate::avro::container::{BlockInfo, FileInfo};
-use crate::decode::{Column, fill_vector, skip};
+use crate::decode::{Column, fill_vector, read_union_branch, skip};
 use crate::error::{binder, internal, invalid_input};
 use crate::file::{FileArgument, read_file};
 use crate::types::{AvroColumn, AvroType, transform_avro_type, transform_schema};
@@ -62,12 +62,11 @@ impl AvroFile {
         let buffer = read_file(context, file)?;
         let info = FileInfo::parse(&buffer)?;
         let schema = &info.schema;
-        let root_name = match schema.node(schema.root()) {
-            crate::avro::schema::Node::Record { name, .. }
-            | crate::avro::schema::Node::Enum { name, .. }
-            | crate::avro::schema::Node::Fixed { name, .. } => name.clone(),
-            _ => "avro_schema".to_owned(),
-        };
+        let root_name = schema
+            .node(schema.root())
+            .name_and_namespace()
+            .map_or("avro_schema", |(name, _)| name)
+            .to_owned();
         let avro_type = transform_schema(schema, schema.root())?;
         let root = transform_avro_type(context, &root_name, &avro_type)?;
         let root_is_struct = root.logical_type.id()? == LogicalTypeID::Struct;
@@ -98,10 +97,6 @@ impl AvroFile {
             root_is_struct,
             columns,
         })
-    }
-
-    fn batch_count(&self) -> usize {
-        self.batches.len()
     }
 }
 
@@ -179,17 +174,7 @@ impl RowReader {
         };
         let mut record: &AvroType = root;
         while record.kind == crate::types::AvroKind::Union {
-            let discriminant = decoder
-                .read_long()
-                .map_err(|e| e.prefixed("Cannot read union discriminant: "))?;
-            let branch = usize::try_from(discriminant)
-                .ok()
-                .filter(|branch| *branch < record.children.len())
-                .ok_or_else(|| {
-                    invalid_input(format!(
-                        "Invalid union discriminant value: ({discriminant})"
-                    ))
-                })?;
+            let branch = read_union_branch(decoder, record.children.len())?;
             record = &record.children[branch].1;
             if record.type_id == LogicalTypeID::SqlNull {
                 columns.iter_mut().for_each(Column::push_null);
@@ -353,7 +338,7 @@ impl DataSourceInitGlobalCallbacks for AvroScanSource {
         bind_data: &AvroFile,
         info: InitGlobalInfo<'_>,
     ) -> Result<AtomicUsize> {
-        if let Some(threads) = NonZeroUsize::new(bind_data.batch_count()) {
+        if let Some(threads) = NonZeroUsize::new(bind_data.batches.len()) {
             info.set_max_threads(threads)?;
         }
         Ok(AtomicUsize::new(0))
