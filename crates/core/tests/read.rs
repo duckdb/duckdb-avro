@@ -53,12 +53,13 @@ fn query_text(conn: &Connection, sql: &str) -> Result<Vec<String>> {
     )?;
     let mut rows = Vec::new();
     while let Some(chunk) = result.next_chunk()? {
+        let readers = (0..chunk.col_count())
+            .map(|column| chunk.get_vector_at::<String>(column)?.reader())
+            .collect::<Result<Vec<_>>>()?;
         for row in 0..chunk.row_count()? {
-            let cells = (0..chunk.col_count())
-                .map(|column| {
-                    let vector = chunk.get_vector_at::<String>(column)?;
-                    Ok(vector.reader()?.get(row)?.unwrap_or("NULL").to_owned())
-                })
+            let cells = readers
+                .iter()
+                .map(|reader| Ok(reader.get(row)?.unwrap_or("NULL").to_owned()))
                 .collect::<Result<Vec<_>>>()?;
             rows.push(cells.join("|"));
         }

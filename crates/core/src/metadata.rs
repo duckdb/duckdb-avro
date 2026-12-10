@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use duckdb_neo::{
-    Parameters, Result,
+    DuckDBType, Result,
     bind_arguments::BindArguments,
     connection::Context,
     data_chunk::DataChunk,
@@ -11,9 +11,9 @@ use duckdb_neo::{
         DataSourceBuilder, DataSourceCallbacks, DataSourceInitGlobalCallbacks, ExecInfo,
         InitGlobalInfo,
     },
-    logical_type::{LogicalType, LogicalTypeID},
     signature::{FunctionParameter, SignatureBuilder},
     table_function::{BindFunctionHandle, TableFunctionBuilder, TableFunctionCallbacks},
+    vector::{Unknown, Vector},
 };
 
 use crate::avro::PrefixError;
@@ -39,8 +39,7 @@ impl TableFunctionCallbacks for AvroMetadata {
         arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<String> {
-        let varchar =
-            LogicalType::create_from_id(context, LogicalTypeID::Varchar, Parameters::None)?;
+        let varchar = String::logical_type(context)?;
         bind_handle.add_result_column("key", &varchar)?;
         bind_handle.add_result_column("value", &varchar)?;
         arguments
@@ -99,24 +98,25 @@ impl DataSourceCallbacks for MetadataSource {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let count = (state.entries.len() - *offset).min(output.capacity()?);
         let rows = &state.entries[*offset..*offset + count];
-        for (index, column) in (0..output.col_count()).zip([0, 1]) {
-            let mut vector = output.get_vector_at_mut::<String>(index)?;
-            vector.set_size(count)?;
-            let mut writer = vector.writer()?;
-            for (row, (key, value)) in rows.iter().enumerate() {
-                writer.set(
-                    row,
-                    if column == 0 {
-                        key.as_str()
-                    } else {
-                        value.as_str()
-                    },
-                )?;
-            }
-        }
+        let [keys, values] = output.get_vector_array_mut([0, 1])?;
+        write_texts(keys, rows.iter().map(|(key, _)| key.as_str()))?;
+        write_texts(values, rows.iter().map(|(_, value)| value.as_str()))?;
         *offset += count;
         Ok(())
     }
+}
+
+fn write_texts<'t>(
+    vector: Vector<'_, Unknown>,
+    texts: impl ExactSizeIterator<Item = &'t str>,
+) -> Result<()> {
+    let mut vector = vector.cast::<String>()?;
+    vector.set_size(texts.len())?;
+    let mut writer = vector.writer()?;
+    for (row, text) in texts.enumerate() {
+        writer.set(row, text)?;
+    }
+    Ok(())
 }
 
 /// `avro_metadata(path)`.

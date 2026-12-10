@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use duckdb_neo::{
-    Parameters, Result,
+    DuckDBType, Result,
     connection::Context,
     logical_type::{LogicalType, LogicalTypeID},
     value::Value,
@@ -73,6 +73,8 @@ pub fn parse_field_ids(
     FieldIdParser {
         context,
         unique_field_ids: HashSet::new(),
+        integer: i32::logical_type(context)?,
+        boolean: bool::logical_type(context)?,
     }
     .parse_children(input, &name_to_type)
 }
@@ -107,6 +109,8 @@ fn non_null<T>(value: Option<T>, column: &str) -> Result<T> {
 struct FieldIdParser<'c> {
     context: &'c Context,
     unique_field_ids: HashSet<i32>,
+    integer: LogicalType,
+    boolean: LogicalType,
 }
 
 impl FieldIdParser<'_> {
@@ -162,13 +166,10 @@ impl FieldIdParser<'_> {
 
             let mut field_id = FieldId::default();
             if let Some(field_id_value) = field_id_value {
-                let integer = LogicalType::create_from_id(
-                    self.context,
-                    LogicalTypeID::Integer,
-                    Parameters::None,
-                )?;
                 let id = non_null(
-                    field_id_value.cast(self.context, &integer)?.get::<i32>()?,
+                    field_id_value
+                        .cast(self.context, &self.integer)?
+                        .get::<i32>()?,
                     &col_name,
                 )?;
                 if !self.unique_field_ids.insert(id) {
@@ -178,13 +179,10 @@ impl FieldIdParser<'_> {
                 }
                 field_id.id = Some(id);
                 if let Some(nullable_value) = nullable_value {
-                    let boolean = LogicalType::create_from_id(
-                        self.context,
-                        LogicalTypeID::Boolean,
-                        Parameters::None,
-                    )?;
                     field_id.nullable = non_null(
-                        nullable_value.cast(self.context, &boolean)?.get::<bool>()?,
+                        nullable_value
+                            .cast(self.context, &self.boolean)?
+                            .get::<bool>()?,
                         &col_name,
                     )?;
                 }

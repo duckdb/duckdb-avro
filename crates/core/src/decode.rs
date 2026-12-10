@@ -1141,8 +1141,9 @@ macro_rules! fill_vector {
                     let mut fields = entries
                         .children_mut()
                         .expect("MAP entries have a key and a value");
-                    fill_child(fields.get_untyped_vector_at_mut(0)?, keys)?;
-                    fill_child(fields.get_untyped_vector_at_mut(1)?, values)?;
+                    let [key_vector, value_vector] = fields.get_vector_array_mut([0, 1])?;
+                    fill_child(key_vector, keys)?;
+                    fill_child(value_vector, values)?;
                 }
                 Data::Union { tags, children, .. } => {
                     write_validity(&mut vector.writer()?, validity)?;

@@ -211,7 +211,7 @@ impl ColumnEncoder {
                 let Node::Enum { symbols, .. } = schema.node(node) else {
                     return Err(schema_mismatch(logical_type));
                 };
-                if symbols.len() != logical_type.get_params()?.len() {
+                if symbols.len() != logical_type.param_count()? {
                     return Err(schema_mismatch(logical_type));
                 }
                 EncoderKind::Enum(EnumIndexWidth::for_symbol_count(symbols.len()))

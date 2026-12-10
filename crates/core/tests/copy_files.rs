@@ -16,12 +16,13 @@ fn rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>> {
     let mut result = conn.query(sql, Parameters::None)?;
     let mut rows = Vec::new();
     while let Some(chunk) = result.next_chunk()? {
+        let vectors = (0..chunk.col_count())
+            .map(|column| chunk.get_vector_at::<Unknown>(column))
+            .collect::<Result<Vec<_>>>()?;
         for row in 0..chunk.row_count()? {
             let mut values = Vec::new();
-            for column in 0..chunk.col_count() {
-                let value = chunk
-                    .get_vector_at::<Unknown>(column)?
-                    .get_value_slow(row)?;
+            for vector in &vectors {
+                let value = vector.get_value_slow(row)?;
                 values.push(if value.is_null()? {
                     "NULL".to_owned()
                 } else {
