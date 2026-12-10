@@ -6,7 +6,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::binary::{Decoder, write_bytes, write_long};
+use super::binary::{AvroWrite, Decoder};
 use super::codec::Codec;
 use super::error::{AvroError, PrefixError, Result};
 use super::schema::Schema;
@@ -202,16 +202,16 @@ pub fn write_header(
     sync: &[u8; SYNC_SIZE],
 ) {
     out.extend_from_slice(&MAGIC);
-    write_long(out, metadata.len() as i64 + 2);
-    write_bytes(out, CODEC_KEY.as_bytes());
-    write_bytes(out, codec.name().as_bytes());
-    write_bytes(out, SCHEMA_KEY.as_bytes());
-    write_bytes(out, schema_json.as_bytes());
+    out.write_long(metadata.len() as i64 + 2);
+    out.write_bytes(CODEC_KEY.as_bytes());
+    out.write_bytes(codec.name().as_bytes());
+    out.write_bytes(SCHEMA_KEY.as_bytes());
+    out.write_bytes(schema_json.as_bytes());
     for (key, value) in metadata {
-        write_bytes(out, key.as_bytes());
-        write_bytes(out, value.as_bytes());
+        out.write_bytes(key.as_bytes());
+        out.write_bytes(value.as_bytes());
     }
-    write_long(out, 0);
+    out.write_long(0);
     out.extend_from_slice(sync);
 }
 
@@ -232,8 +232,8 @@ pub fn write_block(
         codec.encode(data, scratch)?;
         scratch.as_slice()
     };
-    write_long(out, count);
-    write_long(out, compressed.len() as i64);
+    out.write_long(count);
+    out.write_long(compressed.len() as i64);
     out.extend_from_slice(compressed);
     out.extend_from_slice(sync);
     Ok(())
@@ -280,8 +280,8 @@ mod tests {
     }
 
     fn entry(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
-        write_bytes(out, key);
-        write_bytes(out, value);
+        out.write_bytes(key);
+        out.write_bytes(value);
     }
 
     #[test]
@@ -305,8 +305,8 @@ mod tests {
             "Cannot read file header: Cannot read map block count: Cannot read 1 bytes from memory buffer"
         );
         let mut meta = Vec::new();
-        write_long(&mut meta, 1);
-        write_bytes(&mut meta, b"avro.schema");
+        meta.write_long(1);
+        meta.write_bytes(b"avro.schema");
         meta.push(0x80);
         let mut data = MAGIC.to_vec();
         data.extend_from_slice(&meta);
@@ -315,23 +315,23 @@ mod tests {
             "Cannot read file header: Cannot read bytes value: Cannot read bytes length: Cannot read 1 bytes from memory buffer"
         );
         let mut meta = Vec::new();
-        write_long(&mut meta, 1);
-        write_long(&mut meta, 20);
+        meta.write_long(1);
+        meta.write_long(20);
         assert_eq!(
             error(&header(&meta)),
             "Cannot read file header: Cannot read map key: Cannot read 20 bytes from memory buffer"
         );
         let mut meta = Vec::new();
-        write_long(&mut meta, 0);
+        meta.write_long(0);
         assert_eq!(
             error(&header(&meta)),
             "File header doesn't contain a schema"
         );
 
         let mut meta = Vec::new();
-        write_long(&mut meta, 1);
+        meta.write_long(1);
         entry(&mut meta, b"avro.schema", b"\"int\"");
-        write_long(&mut meta, 0);
+        meta.write_long(0);
         let mut data = MAGIC.to_vec();
         data.extend_from_slice(&meta);
         data.extend_from_slice(&SYNC[..10]);
@@ -341,18 +341,18 @@ mod tests {
     #[test]
     fn schema_and_codec_errors() {
         let mut meta = Vec::new();
-        write_long(&mut meta, 1);
+        meta.write_long(1);
         entry(&mut meta, b"avro.schema", b"\"nope\"");
-        write_long(&mut meta, 0);
+        meta.write_long(0);
         assert_eq!(
             error(&header(&meta)),
             "Cannot parse file header: Unknown Avro \"type\": nope"
         );
         let mut meta = Vec::new();
-        write_long(&mut meta, 2);
+        meta.write_long(2);
         entry(&mut meta, b"avro.schema", b"\"int\"");
         entry(&mut meta, b"avro.codec", b"brotli");
-        write_long(&mut meta, 0);
+        meta.write_long(0);
         assert_eq!(
             error(&header(&meta)),
             "File header contains an unknown codec"
@@ -369,26 +369,26 @@ mod tests {
             (b"null\0", Codec::Null),
         ] {
             let mut meta = Vec::new();
-            write_long(&mut meta, 2);
+            meta.write_long(2);
             entry(&mut meta, b"avro.codec", raw);
             entry(&mut meta, b"avro.schema", b"\"int\"");
-            write_long(&mut meta, 0);
+            meta.write_long(0);
             assert_eq!(FileInfo::parse(&header(&meta)).unwrap().codec, codec);
         }
         let mut meta = Vec::new();
-        write_long(&mut meta, 2);
+        meta.write_long(2);
         entry(&mut meta, b"avro.codec", b"zstandardx");
         entry(&mut meta, b"avro.schema", b"\"int\"");
-        write_long(&mut meta, 0);
+        meta.write_long(0);
         assert_eq!(
             error(&header(&meta)),
             "File header contains an unknown codec"
         );
         let mut meta = Vec::new();
-        write_long(&mut meta, 2);
+        meta.write_long(2);
         entry(&mut meta, b"avro.codec", b"snappy\0\0\0\0\0junk");
         entry(&mut meta, b"avro.schema", b"\"int\"");
-        write_long(&mut meta, 0);
+        meta.write_long(0);
         assert_eq!(
             FileInfo::parse(&header(&meta)).unwrap().codec,
             Codec::Snappy
@@ -401,13 +401,13 @@ mod tests {
         let mut first = Vec::new();
         entry(&mut first, b"a", b"1");
         entry(&mut first, b"avro.schema", b"\"long\"");
-        write_long(&mut meta, -2);
-        write_long(&mut meta, first.len() as i64);
+        meta.write_long(-2);
+        meta.write_long(first.len() as i64);
         meta.extend_from_slice(&first);
-        write_long(&mut meta, 2);
+        meta.write_long(2);
         entry(&mut meta, b"b\0ignored", b"2");
         entry(&mut meta, b"a", b"3");
-        write_long(&mut meta, 0);
+        meta.write_long(0);
         let info = FileInfo::parse(&header(&meta)).unwrap();
         assert_eq!(
             info.metadata,
@@ -426,8 +426,8 @@ mod tests {
         let mut out = Vec::new();
         write_header(&mut out, "\"int\"", Codec::Null, &[], &SYNC);
         for (count, data) in blocks {
-            write_long(&mut out, *count);
-            write_long(&mut out, data.len() as i64);
+            out.write_long(*count);
+            out.write_long(data.len() as i64);
             out.extend_from_slice(data);
             out.extend_from_slice(&SYNC);
         }
@@ -453,12 +453,12 @@ mod tests {
             "Invalid Avro file block count or size"
         );
         let mut data = file_with_blocks(&[]);
-        write_long(&mut data, 1);
-        write_long(&mut data, -1);
+        data.write_long(1);
+        data.write_long(-1);
         assert_eq!(error(&data), "Invalid Avro file block count or size");
         let mut data = file_with_blocks(&[]);
-        write_long(&mut data, 1);
-        write_long(&mut data, 100);
+        data.write_long(1);
+        data.write_long(100);
         data.extend_from_slice(&[0; 99]);
         assert_eq!(error(&data), "Avro file block exceeds memory buffer");
         let mut data = file_with_blocks(&[(1, b"\x02")]);
@@ -561,11 +561,11 @@ mod tests {
         let metadata = [("k".to_owned(), "v".to_owned())];
         write_header(&mut out, "\"int\"", Codec::Deflate, &metadata, &SYNC);
         let mut expected = MAGIC.to_vec();
-        write_long(&mut expected, 3);
+        expected.write_long(3);
         entry(&mut expected, b"avro.codec", b"deflate");
         entry(&mut expected, b"avro.schema", b"\"int\"");
         entry(&mut expected, b"k", b"v");
-        write_long(&mut expected, 0);
+        expected.write_long(0);
         expected.extend_from_slice(&SYNC);
         assert_eq!(out, expected);
     }

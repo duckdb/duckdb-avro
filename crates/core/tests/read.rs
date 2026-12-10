@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use avro_core::avro::{
-    binary::{write_bytes, write_long},
+    binary::AvroWrite,
     codec::Codec,
     container::{generate_sync, write_block, write_header},
 };
@@ -69,19 +69,17 @@ fn query_text(conn: &Connection, sql: &str) -> Result<Vec<String>> {
 
 fn longs(values: &[i64]) -> Vec<u8> {
     let mut data = Vec::new();
-    values
-        .iter()
-        .for_each(|value| write_long(&mut data, *value));
+    values.iter().for_each(|value| data.write_long(*value));
     data
 }
 
 fn write_optional_long(data: &mut Vec<u8>, value: Option<i64>) {
     match value {
         Some(value) => {
-            write_long(data, 1);
-            write_long(data, value);
+            data.write_long(1);
+            data.write_long(value);
         }
-        None => write_long(data, 0),
+        None => data.write_long(0),
     }
 }
 
@@ -93,12 +91,12 @@ fn record_schema(fields: &str) -> String {
 fn duplicate_map_keys_keep_first_position_and_last_value() -> Result<()> {
     let schema = record_schema(r#"{"name":"m","type":{"type":"map","values":"long"}}"#);
     let mut data = Vec::new();
-    write_long(&mut data, 3);
+    data.write_long(3);
     for (key, value) in [("a", 1), ("b", 2), ("a", 3)] {
-        write_bytes(&mut data, key.as_bytes());
-        write_long(&mut data, value);
+        data.write_bytes(key.as_bytes());
+        data.write_long(value);
     }
-    write_long(&mut data, 0);
+    data.write_long(0);
     let file = TempFile::new("duplicate_keys", &schema, &[(1, data)]);
     let conn = connect()?;
     assert_eq!(
@@ -112,14 +110,14 @@ fn duplicate_map_keys_keep_first_position_and_last_value() -> Result<()> {
 fn duplicate_map_keys_in_large_maps() -> Result<()> {
     let schema = record_schema(r#"{"name":"m","type":{"type":"map","values":"long"}}"#);
     let mut data = Vec::new();
-    write_long(&mut data, 41);
+    data.write_long(41);
     for index in 0..40 {
-        write_bytes(&mut data, format!("k{index}").as_bytes());
-        write_long(&mut data, index);
+        data.write_bytes(format!("k{index}").as_bytes());
+        data.write_long(index);
     }
-    write_bytes(&mut data, b"k20");
-    write_long(&mut data, 99);
-    write_long(&mut data, 0);
+    data.write_bytes(b"k20");
+    data.write_long(99);
+    data.write_long(0);
     let file = TempFile::new("duplicate_keys_large", &schema, &[(1, data)]);
     let conn = connect()?;
     let sql = format!(
@@ -141,18 +139,18 @@ fn projection_skips_nested_fields() -> Result<()> {
     for row in 0..3i64 {
         // an array block with a byte size, which a skip can jump over
         let mut items = Vec::new();
-        write_long(&mut items, 1);
-        write_bytes(&mut items, b"key");
-        write_long(&mut items, 1);
-        write_bytes(&mut items, b"value");
-        write_long(&mut items, 0);
-        write_long(&mut data, -1);
-        write_long(&mut data, items.len() as i64);
+        items.write_long(1);
+        items.write_bytes(b"key");
+        items.write_long(1);
+        items.write_bytes(b"value");
+        items.write_long(0);
+        data.write_long(-1);
+        data.write_long(items.len() as i64);
         data.extend_from_slice(&items);
-        write_long(&mut data, 0);
-        write_long(&mut data, 2);
-        write_bytes(&mut data, b"text");
-        write_long(&mut data, row * 10);
+        data.write_long(0);
+        data.write_long(2);
+        data.write_bytes(b"text");
+        data.write_long(row * 10);
     }
     let file = TempFile::new("projection", &schema, &[(3, data)]);
     let conn = connect()?;
@@ -170,9 +168,9 @@ fn root_record_in_nullable_union() -> Result<()> {
         record_schema(r#"{"name":"a","type":"int"}"#)
     );
     let mut data = Vec::new();
-    write_long(&mut data, 1);
-    write_long(&mut data, 7);
-    write_long(&mut data, 0);
+    data.write_long(1);
+    data.write_long(7);
+    data.write_long(0);
     let file = TempFile::new("root_union", &schema, &[(2, data)]);
     let conn = connect()?;
     assert_eq!(
@@ -221,8 +219,8 @@ fn malformed_blocks_are_errors() -> Result<()> {
 fn union_of_only_nulls_reads_its_branch_index() -> Result<()> {
     let schema = record_schema(r#"{"name":"n","type":["null","null"]},{"name":"a","type":"long"}"#);
     let mut data = Vec::new();
-    write_long(&mut data, 1);
-    write_long(&mut data, 42);
+    data.write_long(1);
+    data.write_long(42);
     let file = TempFile::new("null_union", &schema, &[(1, data)]);
     let conn = connect()?;
     assert_eq!(
@@ -281,11 +279,11 @@ fn block_counts_are_bounded_by_the_data() -> Result<()> {
         let mut data = Vec::new();
         for blocks in [null_blocks, int_blocks] {
             for count in blocks {
-                write_long(&mut data, *count);
+                data.write_long(*count);
             }
-            write_long(&mut data, 0);
+            data.write_long(0);
         }
-        write_long(&mut data, 1);
+        data.write_long(1);
         let file = TempFile::new(name, &schema, &[(1, data)]);
         for columns in ["*", "a"] {
             let message = read_error(
@@ -355,10 +353,10 @@ fn unknown_logical_types_are_ignored() -> Result<()> {
         r#"{"name":"d","type":{"type":"double","logicalType":"decimal","precision":39}}"#
     ));
     let mut data = Vec::new();
-    write_long(&mut data, 42);
-    write_bytes(&mut data, b"abc");
+    data.write_long(42);
+    data.write_bytes(b"abc");
     data.push(1);
-    write_long(&mut data, 7);
+    data.write_long(7);
     data.extend_from_slice(&0.5f64.to_le_bytes());
     let file = TempFile::new("unknown_logical", &schema, &[(1, data)]);
     let conn = connect()?;
@@ -465,7 +463,7 @@ fn invalid_decimals_are_read_as_bytes() -> Result<()> {
             r#"{{"name":"b","type":{{"type":"bytes","logicalType":"decimal",{attributes}}}}},{{"name":"f","type":{{"type":"fixed","name":"f","size":2,"logicalType":"decimal",{attributes}}}}}"#
         ));
         let mut data = Vec::new();
-        write_bytes(&mut data, b"\x01\x2c");
+        data.write_bytes(b"\x01\x2c");
         data.extend_from_slice(b"\x01\x2c");
         let file = TempFile::new(name, &schema, &[(1, data)]);
         assert_eq!(column_types(&conn, &file)?, [expected, expected], "{name}");
@@ -489,10 +487,10 @@ fn durations_are_intervals() -> Result<()> {
         r#"{"name":"d","type":["null",{"type":"fixed","name":"duration","size":12,"logicalType":"duration"}]}"#,
     );
     let mut data = Vec::new();
-    write_long(&mut data, 1);
+    data.write_long(1);
     data.extend(duration(14, 2, 3_723_004));
-    write_long(&mut data, 0);
-    write_long(&mut data, 1);
+    data.write_long(0);
+    data.write_long(1);
     data.extend(duration(0, 0, u32::MAX));
     let file = TempFile::new("duration", &schema, &[(3, data)]);
     let conn = connect()?;
@@ -518,7 +516,7 @@ fn durations_are_intervals() -> Result<()> {
         ),
     ] {
         let mut data = Vec::new();
-        write_long(&mut data, 1);
+        data.write_long(1);
         data.extend(value);
         let file = TempFile::new(name, &schema, &[(1, data)]);
         let error = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
@@ -531,8 +529,8 @@ fn durations_are_intervals() -> Result<()> {
 fn uuid_strings_are_parsed() -> Result<()> {
     let schema = record_schema(r#"{"name":"id","type":{"type":"string","logicalType":"uuid"}}"#);
     let mut data = Vec::new();
-    write_bytes(&mut data, b"123e4567-e89b-12d3-a456-426614174000");
-    write_bytes(&mut data, b"FFFFFFFF-0000-0000-0000-00000000000A");
+    data.write_bytes(b"123e4567-e89b-12d3-a456-426614174000");
+    data.write_bytes(b"FFFFFFFF-0000-0000-0000-00000000000A");
     let file = TempFile::new("uuid_string", &schema, &[(2, data)]);
     let conn = connect()?;
     assert_eq!(column_types(&conn, &file)?, ["UUID"]);
@@ -551,7 +549,7 @@ fn uuid_strings_are_parsed() -> Result<()> {
         ("uuid_hex_letter", "123e4567-e89b-12d3-a456-42661417400g"),
     ] {
         let mut data = Vec::new();
-        write_bytes(&mut data, text.as_bytes());
+        data.write_bytes(text.as_bytes());
         let file = TempFile::new(name, &schema, &[(1, data)]);
         let error = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
         assert!(
@@ -674,23 +672,23 @@ fn null_items_of_map_arrays_are_dropped() -> Result<()> {
         [Some((1, 2)), None, Some((3, 4))],
         [None, None, Some((5, 6))],
     ] {
-        write_long(&mut data, 3);
+        data.write_long(3);
         for item in items {
             match item {
                 Some((key, value)) => {
-                    write_long(&mut data, 1);
-                    write_long(&mut data, key);
-                    write_long(&mut data, value);
+                    data.write_long(1);
+                    data.write_long(key);
+                    data.write_long(value);
                 }
-                None => write_long(&mut data, 0),
+                None => data.write_long(0),
             }
         }
-        write_long(&mut data, 0);
-        write_long(&mut data, 2);
-        write_long(&mut data, 0);
-        write_long(&mut data, 1);
-        write_long(&mut data, 9);
-        write_long(&mut data, 0);
+        data.write_long(0);
+        data.write_long(2);
+        data.write_long(0);
+        data.write_long(1);
+        data.write_long(9);
+        data.write_long(0);
     }
     let file = TempFile::new("map_array_nulls", &schema, &[(2, data)]);
     let conn = connect()?;
@@ -713,12 +711,12 @@ fn duplicate_map_keys_move_nulls() -> Result<()> {
         [("a", None), ("b", Some(2)), ("a", Some(3))],
         [("a", Some(1)), ("b", None), ("a", None)],
     ] {
-        write_long(&mut data, 3);
+        data.write_long(3);
         for (key, value) in entries {
-            write_bytes(&mut data, key.as_bytes());
+            data.write_bytes(key.as_bytes());
             write_optional_long(&mut data, value);
         }
-        write_long(&mut data, 0);
+        data.write_long(0);
     }
     let file = TempFile::new("duplicate_keys_nulls", &schema, &[(2, data)]);
     let conn = connect()?;
@@ -738,28 +736,28 @@ fn duplicate_map_keys_toggle_nulls_on_the_hash_path() -> Result<()> {
     let mut data = Vec::new();
     let keys = 4096;
     let updates = 8192;
-    write_long(&mut data, keys + updates + 1);
+    data.write_long(keys + updates + 1);
     for key in 0..keys {
-        write_bytes(&mut data, format!("k{key}").as_bytes());
-        write_long(&mut data, 0);
+        data.write_bytes(format!("k{key}").as_bytes());
+        data.write_long(0);
     }
     for update in 0..updates {
-        write_bytes(&mut data, b"k0");
-        write_long(&mut data, update % 2);
+        data.write_bytes(b"k0");
+        data.write_long(update % 2);
         if update % 2 == 1 {
-            write_long(&mut data, 1);
-            write_long(&mut data, update);
-            write_long(&mut data, 1);
-            write_bytes(&mut data, b"last");
+            data.write_long(1);
+            data.write_long(update);
+            data.write_long(1);
+            data.write_bytes(b"last");
         }
     }
-    write_bytes(&mut data, b"end");
-    write_long(&mut data, 1);
-    write_long(&mut data, 1);
-    write_long(&mut data, 7);
-    write_long(&mut data, 1);
-    write_bytes(&mut data, b"new");
-    write_long(&mut data, 0);
+    data.write_bytes(b"end");
+    data.write_long(1);
+    data.write_long(1);
+    data.write_long(7);
+    data.write_long(1);
+    data.write_bytes(b"new");
+    data.write_long(0);
     let file = TempFile::new("duplicate_keys_hash_nulls", &schema, &[(1, data)]);
     let conn = connect()?;
     assert_eq!(
@@ -784,7 +782,7 @@ fn recursion_is_detected_by_schema_node() -> Result<()> {
         r#"{"type":"record","name":"b.R","fields":[{"name":"x","type":"int"}]}}]}"#
     );
     let mut data = Vec::new();
-    write_long(&mut data, 5);
+    data.write_long(5);
     let file = TempFile::new("same_simple_name", schema, &[(1, data)]);
     let conn = connect()?;
     assert_eq!(
@@ -808,7 +806,7 @@ fn names_need_not_be_identifiers() -> Result<()> {
         r#"{"type":"record","name":"x y","fields":[{"name":"\"c\"","type":"int"}]}}]}"#
     );
     let mut data = Vec::new();
-    write_long(&mut data, 5);
+    data.write_long(5);
     let file = TempFile::new("lenient_names", schema, &[(1, data)]);
     let conn = connect()?;
     let sql = format!(
@@ -830,7 +828,7 @@ fn names_need_not_be_identifiers() -> Result<()> {
 fn row_cut_off_at_a_value_boundary_ends_the_block_early() -> Result<()> {
     let schema = record_schema(r#"{"name":"a","type":"long"},{"name":"s","type":"string"}"#);
     let mut data = Vec::new();
-    write_long(&mut data, 1);
+    data.write_long(1);
     let file = TempFile::new("cut_off", &schema, &[(1, data)]);
     let conn = connect()?;
     let message = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
@@ -840,8 +838,8 @@ fn row_cut_off_at_a_value_boundary_ends_the_block_early() -> Result<()> {
     );
 
     let mut data = Vec::new();
-    write_long(&mut data, 1);
-    write_long(&mut data, 10);
+    data.write_long(1);
+    data.write_long(10);
     data.extend_from_slice(b"ab");
     let file = TempFile::new("cut_off_value", &schema, &[(1, data)]);
     let message = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
@@ -934,8 +932,8 @@ fn timestamp_millis_extremes() -> Result<()> {
         ("timestamp_millis_underflow", -largest - 1),
     ] {
         let mut data = Vec::new();
-        write_long(&mut data, 0);
-        write_long(&mut data, value);
+        data.write_long(0);
+        data.write_long(value);
         let file = TempFile::new(name, &schema, &[(1, data)]);
         let error = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
         assert!(
@@ -966,29 +964,29 @@ fn nulls_and_dropped_map_items_span_chunks() -> Result<()> {
     for start in (0..rows).step_by(1000) {
         let mut data = Vec::new();
         for i in start..start + 1000 {
-            write_long(&mut data, i);
-            write_long(&mut data, 2);
-            write_long(&mut data, 1);
-            write_long(&mut data, i);
-            write_long(&mut data, 2 * i);
-            write_long(&mut data, 0);
-            write_long(&mut data, 0);
-            write_long(&mut data, 2);
-            write_long(&mut data, 0);
-            write_long(&mut data, 1);
-            write_long(&mut data, i);
-            write_long(&mut data, 0);
+            data.write_long(i);
+            data.write_long(2);
+            data.write_long(1);
+            data.write_long(i);
+            data.write_long(2 * i);
+            data.write_long(0);
+            data.write_long(0);
+            data.write_long(2);
+            data.write_long(0);
+            data.write_long(1);
+            data.write_long(i);
+            data.write_long(0);
             let entries: &[(&str, Option<i64>)] = if i % 2 == 0 {
                 &[("a", Some(i)), ("b", None), ("a", None)]
             } else {
                 &[("a", None), ("a", Some(i))]
             };
-            write_long(&mut data, entries.len() as i64);
+            data.write_long(entries.len() as i64);
             for (key, value) in entries {
-                write_bytes(&mut data, key.as_bytes());
+                data.write_bytes(key.as_bytes());
                 write_optional_long(&mut data, *value);
             }
-            write_long(&mut data, 0);
+            data.write_long(0);
             write_optional_long(&mut data, (i % 3 != 0).then_some(i));
         }
         blocks.push((0, Vec::new()));

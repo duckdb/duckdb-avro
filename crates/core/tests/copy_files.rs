@@ -2,7 +2,7 @@
 
 mod common;
 
-use avro_core::avro::binary::{write_bytes, write_double, write_float, write_int, write_long};
+use avro_core::avro::binary::AvroWrite;
 use avro_core::avro::codec::Codec;
 use avro_core::avro::container::FileInfo;
 use common::{connect, test_dir};
@@ -242,27 +242,27 @@ fn null_type_is_never_wrapped_in_a_union() -> Result<()> {
     let expected = bytes(|out| {
         // id 1, u, s {u, v 42}, a [NULL, NULL], m {a: NULL}
         out.extend([PRESENT]);
-        write_int(out, 1);
+        out.write_int(1);
         out.extend([PRESENT, PRESENT]);
-        write_int(out, 42);
+        out.write_int(42);
         out.extend([PRESENT]);
-        write_long(out, 2);
-        write_long(out, 0);
+        out.write_long(2);
+        out.write_long(0);
         out.extend([PRESENT]);
-        write_long(out, 1);
+        out.write_long(1);
         out.extend([PRESENT]);
-        write_bytes(out, b"a");
-        write_long(out, 0);
+        out.write_bytes(b"a");
+        out.write_long(0);
         // id 2, u, s NULL, a [], m {}
         out.extend([PRESENT]);
-        write_int(out, 2);
+        out.write_int(2);
         out.extend([NULL, PRESENT]);
-        write_long(out, 0);
+        out.write_long(0);
         out.extend([PRESENT]);
-        write_long(out, 0);
+        out.write_long(0);
         // id 3, u, s {u, v NULL}, a NULL, m NULL
         out.extend([PRESENT]);
-        write_int(out, 3);
+        out.write_int(3);
         out.extend([PRESENT, NULL, NULL, NULL]);
     });
     assert_eq!(data(&plain), expected);
@@ -391,23 +391,23 @@ fn values_of_every_type() -> Result<()> {
     )?;
     let expected = bytes(|out| {
         out.push(PRESENT);
-        write_bytes(out, b"abc");
+        out.write_bytes(b"abc");
         out.push(PRESENT);
-        write_bytes(out, &[1, 2]);
+        out.write_bytes(&[1, 2]);
         out.push(PRESENT);
-        write_int(out, i32::MAX);
+        out.write_int(i32::MAX);
         out.push(PRESENT);
-        write_long(out, i64::MAX);
+        out.write_long(i64::MAX);
         out.push(PRESENT);
-        write_float(out, 1.5);
+        out.write_float(1.5);
         out.push(PRESENT);
-        write_double(out, 2.5);
+        out.write_double(2.5);
         out.extend([PRESENT, 1]);
         out.push(PRESENT);
-        write_int(out, 1);
+        out.write_int(1);
         for stored_value in [1_000_000, 1_000_000, 1_000, 1, 1_000_000, 2] {
             out.push(PRESENT);
-            write_long(out, stored_value);
+            out.write_long(stored_value);
         }
         out.push(PRESENT);
         out.extend([
@@ -421,22 +421,22 @@ fn values_of_every_type() -> Result<()> {
         out.push(PRESENT);
         out.extend(&(-10_000_000_003_i128).to_be_bytes()[7..]);
         out.push(PRESENT);
-        write_long(out, 2);
+        out.write_long(2);
         out.push(PRESENT);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(NULL);
-        write_long(out, 0);
+        out.write_long(0);
         out.push(PRESENT);
-        write_long(out, 0);
+        out.write_long(0);
         out.push(PRESENT);
-        write_long(out, 1);
+        out.write_long(1);
         out.push(PRESENT);
-        write_bytes(out, b"k");
+        out.write_bytes(b"k");
         out.push(PRESENT);
-        write_int(out, 7);
-        write_long(out, 0);
+        out.write_int(7);
+        out.write_long(0);
         out.extend([PRESENT, PRESENT]);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(NULL);
         out.push(NULL);
     });
@@ -458,11 +458,11 @@ fn required_fields_have_no_union_branch() -> Result<()> {
          'field3': {'__duckdb_field_id': 4, '__duckdb_nullable': false, 'list': {'__duckdb_field_id': 5, '__duckdb_nullable': false}}}",
     )?;
     let expected = bytes(|out| {
-        write_int(out, 1);
-        write_int(out, 1);
-        write_long(out, 1);
-        write_int(out, 1);
-        write_long(out, 0);
+        out.write_int(1);
+        out.write_int(1);
+        out.write_long(1);
+        out.write_int(1);
+        out.write_long(0);
     });
     assert_eq!(data(&target), expected);
     Ok(())
@@ -487,7 +487,7 @@ fn timestamp_ms_is_written_as_millis() -> Result<()> {
     let expected = bytes(|out| {
         for millis in [-1, 1_705_322_096_789, i64::MAX, -i64::MAX] {
             out.push(PRESENT);
-            write_long(out, millis);
+            out.write_long(millis);
         }
     });
     assert_eq!(data(&target), expected);
@@ -655,14 +655,14 @@ fn union_values_are_branch_indices() -> Result<()> {
         "",
     )?;
     let expected = bytes(|out| {
-        write_long(out, 1);
-        write_int(out, 7);
-        write_long(out, 2);
-        write_bytes(out, b"x");
-        write_long(out, 3);
+        out.write_long(1);
+        out.write_int(7);
+        out.write_long(2);
+        out.write_bytes(b"x");
+        out.write_long(3);
         out.push(PRESENT);
-        write_int(out, 3);
-        write_long(out, 0);
+        out.write_int(3);
+        out.write_long(0);
     });
     assert_eq!(data(&nullable), expected);
 
@@ -674,13 +674,13 @@ fn union_values_are_branch_indices() -> Result<()> {
         "FIELD_IDS {'u': {'__duckdb_field_id': 1, '__duckdb_nullable': false}}",
     )?;
     let expected = bytes(|out| {
-        write_long(out, 0);
-        write_int(out, 7);
-        write_long(out, 1);
-        write_bytes(out, b"x");
-        write_long(out, 2);
+        out.write_long(0);
+        out.write_int(7);
+        out.write_long(1);
+        out.write_bytes(b"x");
+        out.write_long(2);
         out.push(PRESENT);
-        write_int(out, 3);
+        out.write_int(3);
     });
     assert_eq!(data(&required), expected);
     Ok(())
@@ -717,7 +717,7 @@ fn enum_values_are_symbol_indices() -> Result<()> {
                 match index {
                     Some(index) => {
                         out.push(PRESENT);
-                        write_long(out, index);
+                        out.write_long(index);
                     }
                     None => out.push(NULL),
                 }
@@ -742,34 +742,34 @@ fn constant_and_repeated_vectors() -> Result<()> {
     )?;
     let row = bytes(|out| {
         out.extend([PRESENT, PRESENT]);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(PRESENT);
-        write_bytes(out, b"x");
+        out.write_bytes(b"x");
         out.push(PRESENT);
-        write_long(out, 2);
+        out.write_long(2);
         out.push(PRESENT);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(PRESENT);
-        write_int(out, 2);
-        write_long(out, 0);
+        out.write_int(2);
+        out.write_long(0);
         out.push(PRESENT);
-        write_long(out, 1);
+        out.write_long(1);
         out.push(PRESENT);
-        write_bytes(out, b"k");
+        out.write_bytes(b"k");
         out.push(PRESENT);
-        write_long(out, 1);
+        out.write_long(1);
         out.push(PRESENT);
-        write_int(out, 3);
-        write_long(out, 0);
-        write_long(out, 0);
+        out.write_int(3);
+        out.write_long(0);
+        out.write_long(0);
         out.push(PRESENT);
-        write_bytes(out, b"v");
+        out.write_bytes(b"v");
         out.push(PRESENT);
-        write_int(out, 5);
+        out.write_int(5);
         out.push(PRESENT);
-        write_long(out, 1);
-        write_long(out, 2);
-        write_bytes(out, b"y");
+        out.write_long(1);
+        out.write_long(2);
+        out.write_bytes(b"y");
     });
     assert_eq!(data(&target), row.repeat(3));
     Ok(())
@@ -860,7 +860,7 @@ fn every_row_is_kept_across_block_boundaries() -> Result<()> {
         );
         let row = bytes(|out| {
             out.push(PRESENT);
-            write_bytes(out, "x".repeat(length).as_bytes());
+            out.write_bytes("x".repeat(length).as_bytes());
         });
         let all = file_blocks
             .into_iter()

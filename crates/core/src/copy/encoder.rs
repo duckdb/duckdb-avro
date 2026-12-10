@@ -14,9 +14,7 @@ use duckdb_neo::{
 };
 
 use super::schema::{EMPTY_STRUCT_MARKER, decimal_fixed_size, struct_children, type_param};
-use crate::avro::binary::{
-    write_boolean, write_bytes, write_double, write_float, write_int, write_long,
-};
+use crate::avro::binary::AvroWrite;
 use crate::avro::schema::{Node, NodeId, Schema};
 use crate::error::{internal, invalid_input};
 use crate::types::{DecimalStorage, EnumIndexWidth};
@@ -351,6 +349,54 @@ impl<'a> EnumValues<'a> {
     }
 }
 
+trait AvroElement: ReadableNativeElement + 'static {
+    fn write_avro(value: Self::Ref<'_>, out: &mut Vec<u8>);
+}
+
+macro_rules! avro_elements {
+    ($($element:ty => |$value:ident, $out:ident| $write:expr;)*) => {
+        $(impl AvroElement for $element {
+            fn write_avro($value: Self::Ref<'_>, $out: &mut Vec<u8>) {
+                $write
+            }
+        })*
+    };
+}
+
+avro_elements! {
+    bool => |value, out| out.write_boolean(*value);
+    i32 => |value, out| out.write_int(*value);
+    i64 => |value, out| out.write_long(*value);
+    f32 => |value, out| out.write_float(*value);
+    f64 => |value, out| out.write_double(*value);
+    UncheckedString => |value, out| out.write_bytes(value.as_bytes());
+    BlobValue => |value, out| out.write_bytes(value);
+    DateValue => |value, out| out.write_int(value.0);
+    TimeValue => |value, out| out.write_long(value.0);
+    TimestampValue => |value, out| out.write_long(value.0);
+    TimestampMsValue => |value, out| out.write_long(value.0);
+    TimestampNsValue => |value, out| out.write_long(value.0);
+    TimestampTzValue => |value, out| out.write_long(value.0);
+    TimestampTzNsValue => |value, out| out.write_long(value.0);
+    UuidValueRaw => |value, out| out.extend_from_slice(&value.to_bytes());
+}
+
+trait DecimalElement: ReadableNativeElement + 'static {
+    fn unscaled(value: Self::Ref<'_>) -> i128;
+}
+
+macro_rules! decimal_elements {
+    ($($element:ty),*) => {
+        $(impl DecimalElement for $element {
+            fn unscaled(value: Self::Ref<'_>) -> i128 {
+                value.0.into()
+            }
+        })*
+    };
+}
+
+decimal_elements!(ShortDecimal, WordDecimal, LongDecimal, HugeDecimal);
+
 fn write_decimal(out: &mut Vec<u8>, value: i128, size: usize) {
     let bytes = value.to_be_bytes();
     out.extend_from_slice(&bytes[bytes.len() - size..]);
@@ -422,7 +468,7 @@ impl<'a> ColumnReader<'a> {
 
     fn write_null(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.encoder.nullable {
-            write_long(out, 0);
+            out.write_long(0);
         } else if !matches!(self.encoder.kind, EncoderKind::Null) {
             return Err(non_nullable_error(&self.encoder.type_name));
         }
@@ -439,93 +485,67 @@ impl<'a> ColumnReader<'a> {
             return self.write_null(out);
         };
         if self.encoder.nullable {
-            write_long(out, 1);
+            out.write_long(1);
         }
         write(out, value)
+    }
+
+    fn write_element<T: AvroElement>(
+        &self,
+        values: &VectorReader<'_, T>,
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.write(values.get(row)?, out, |out, value| {
+            T::write_avro(value, out);
+            Ok(())
+        })
+    }
+
+    fn write_decimal_element<T: DecimalElement>(
+        &self,
+        values: &VectorReader<'_, T>,
+        size: usize,
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.write(values.get(row)?, out, |out, value| {
+            write_decimal(out, T::unscaled(value), size);
+            Ok(())
+        })
     }
 
     /// Appends the encoding of `row`.
     pub fn encode(&self, row: usize, out: &mut Vec<u8>) -> Result<()> {
         match &self.values {
             Values::Null => self.write_null(out),
-            Values::Boolean(values) => self.write(values.get(row)?, out, |out, value| {
-                write_boolean(out, *value);
-                Ok(())
-            }),
-            Values::Integer(values) => self.write(values.get(row)?, out, |out, value| {
-                write_int(out, *value);
-                Ok(())
-            }),
-            Values::BigInt(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, *value);
-                Ok(())
-            }),
-            Values::Float(values) => self.write(values.get(row)?, out, |out, value| {
-                write_float(out, *value);
-                Ok(())
-            }),
-            Values::Double(values) => self.write(values.get(row)?, out, |out, value| {
-                write_double(out, *value);
-                Ok(())
-            }),
-            Values::Varchar(values) => self.write(values.get(row)?, out, |out, value| {
-                write_bytes(out, value.as_bytes());
-                Ok(())
-            }),
-            Values::Blob(values) => self.write(values.get(row)?, out, |out, value| {
-                write_bytes(out, value);
-                Ok(())
-            }),
-            Values::Date(values) => self.write(values.get(row)?, out, |out, value| {
-                write_int(out, value.0);
-                Ok(())
-            }),
-            Values::Time(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::Timestamp(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampMs(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampNs(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampTz(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampTzNs(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::Uuid(values) => self.write(values.get(row)?, out, |out, value| {
-                out.extend_from_slice(&value.to_bytes());
-                Ok(())
-            }),
+            Values::Boolean(values) => self.write_element(values, row, out),
+            Values::Integer(values) => self.write_element(values, row, out),
+            Values::BigInt(values) => self.write_element(values, row, out),
+            Values::Float(values) => self.write_element(values, row, out),
+            Values::Double(values) => self.write_element(values, row, out),
+            Values::Varchar(values) => self.write_element(values, row, out),
+            Values::Blob(values) => self.write_element(values, row, out),
+            Values::Date(values) => self.write_element(values, row, out),
+            Values::Time(values) => self.write_element(values, row, out),
+            Values::Timestamp(values) => self.write_element(values, row, out),
+            Values::TimestampMs(values) => self.write_element(values, row, out),
+            Values::TimestampNs(values) => self.write_element(values, row, out),
+            Values::TimestampTz(values) => self.write_element(values, row, out),
+            Values::TimestampTzNs(values) => self.write_element(values, row, out),
+            Values::Uuid(values) => self.write_element(values, row, out),
             Values::ShortDecimal(values, size) => {
-                self.write(values.get(row)?, out, |out, value| {
-                    write_decimal(out, value.0.into(), *size);
-                    Ok(())
-                })
+                self.write_decimal_element(values, *size, row, out)
             }
-            Values::WordDecimal(values, size) => self.write(values.get(row)?, out, |out, value| {
-                write_decimal(out, value.0.into(), *size);
-                Ok(())
-            }),
-            Values::LongDecimal(values, size) => self.write(values.get(row)?, out, |out, value| {
-                write_decimal(out, value.0.into(), *size);
-                Ok(())
-            }),
-            Values::HugeDecimal(values, size) => self.write(values.get(row)?, out, |out, value| {
-                write_decimal(out, value.0, *size);
-                Ok(())
-            }),
+            Values::WordDecimal(values, size) => {
+                self.write_decimal_element(values, *size, row, out)
+            }
+            Values::LongDecimal(values, size) => {
+                self.write_decimal_element(values, *size, row, out)
+            }
+            Values::HugeDecimal(values, size) => {
+                self.write_decimal_element(values, *size, row, out)
+            }
             Values::Struct { rows, fields } => self.write(rows.get(row)?, out, |out, ()| {
                 for field in fields {
                     field.encode(row, out)?;
@@ -535,12 +555,12 @@ impl<'a> ColumnReader<'a> {
             Values::List { rows, items } => self.write(rows.get(row)?, out, |out, entry| {
                 let (offset, length) = entry_range(entry)?;
                 if length > 0 {
-                    write_long(out, entry.length() as i64);
+                    out.write_long(entry.length() as i64);
                 }
                 for item in offset..offset + length {
                     items.encode(item, out)?;
                 }
-                write_long(out, 0);
+                out.write_long(0);
                 Ok(())
             }),
             Values::Map {
@@ -551,7 +571,7 @@ impl<'a> ColumnReader<'a> {
             } => self.write(rows.get(row)?, out, |out, entry| {
                 let (offset, length) = entry_range(entry)?;
                 if length > 0 {
-                    write_long(out, entry.length() as i64);
+                    out.write_long(entry.length() as i64);
                 }
                 for item in offset..offset + length {
                     if entries.is_null(item)? {
@@ -560,11 +580,11 @@ impl<'a> ColumnReader<'a> {
                     key.encode(item, out)?;
                     value.encode(item, out)?;
                 }
-                write_long(out, 0);
+                out.write_long(0);
                 Ok(())
             }),
             Values::Enum(values) => self.write(values.get(row)?, out, |out, index| {
-                write_long(out, i64::from(index));
+                out.write_long(i64::from(index));
                 Ok(())
             }),
             Values::Union {
@@ -582,7 +602,7 @@ impl<'a> ColumnReader<'a> {
                         members.len()
                     ))
                 })?;
-                write_long(out, i64::from(tag) + i64::from(self.encoder.nullable));
+                out.write_long(i64::from(tag) + i64::from(self.encoder.nullable));
                 member.encode(row, out)
             }
         }

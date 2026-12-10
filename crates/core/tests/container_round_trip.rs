@@ -1,4 +1,4 @@
-use avro_core::avro::binary::{write_bytes, write_long};
+use avro_core::avro::binary::AvroWrite;
 use avro_core::avro::codec::Codec;
 use avro_core::avro::container::{FileInfo, generate_sync, write_block, write_header};
 
@@ -17,9 +17,9 @@ const SCHEMA: &str = r#"{"type":"record","name":"row","namespace":"test","fields
 fn encoded_rows(start: i64, count: i64) -> Vec<u8> {
     let mut out = Vec::new();
     for id in start..start + count {
-        write_long(&mut out, id);
-        write_long(&mut out, 1);
-        write_bytes(&mut out, format!("row number {id}").as_bytes());
+        out.write_long(id);
+        out.write_long(1);
+        out.write_bytes(format!("row number {id}").as_bytes());
     }
     out
 }
