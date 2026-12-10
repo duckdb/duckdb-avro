@@ -74,20 +74,7 @@ impl AvroFile {
         } else {
             vec![root]
         };
-        let mut batches = Vec::new();
-        let mut start = 0;
-        let mut rows = 0;
-        for (index, block) in info.blocks.iter().enumerate() {
-            rows += block.object_count;
-            if rows >= BATCH_ROWS {
-                batches.push(start..index + 1);
-                start = index + 1;
-                rows = 0;
-            }
-        }
-        if start < info.blocks.len() {
-            batches.push(start..info.blocks.len());
-        }
+        let batches = group_blocks(&info.blocks);
         Ok(AvroFile {
             buffer,
             info,
@@ -97,6 +84,24 @@ impl AvroFile {
             batches,
         })
     }
+}
+
+fn group_blocks(blocks: &[BlockInfo]) -> Vec<Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut rows = 0;
+    for (index, block) in blocks.iter().enumerate() {
+        rows += block.object_count;
+        if rows >= BATCH_ROWS {
+            batches.push(start..index + 1);
+            start = index + 1;
+            rows = 0;
+        }
+    }
+    if start < blocks.len() {
+        batches.push(start..blocks.len());
+    }
+    batches
 }
 
 #[derive(Debug)]
