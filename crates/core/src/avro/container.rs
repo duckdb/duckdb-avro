@@ -193,50 +193,60 @@ fn index_blocks(
     Ok(blocks)
 }
 
-/// The bytes of a file header: magic, metadata (avro.codec, avro.schema, then `metadata` in order), 0, sync.
-pub fn write_header(
-    out: &mut Vec<u8>,
-    schema_json: &str,
+/// Writes the header and the blocks of one object container file.
+pub struct ContainerWriter {
     codec: Codec,
-    metadata: &[(String, String)],
-    sync: &[u8; SYNC_SIZE],
-) {
-    out.extend_from_slice(&MAGIC);
-    out.write_long(metadata.len() as i64 + 2);
-    out.write_bytes(CODEC_KEY.as_bytes());
-    out.write_bytes(codec.name().as_bytes());
-    out.write_bytes(SCHEMA_KEY.as_bytes());
-    out.write_bytes(schema_json.as_bytes());
-    for (key, value) in metadata {
-        out.write_bytes(key.as_bytes());
-        out.write_bytes(value.as_bytes());
-    }
-    out.write_long(0);
-    out.extend_from_slice(sync);
+    sync: [u8; SYNC_SIZE],
+    scratch: Vec<u8>,
 }
 
-/// Appends one block (count, size, compressed data, sync) holding `object_count` encoded objects.
-pub fn write_block(
-    out: &mut Vec<u8>,
-    object_count: u64,
-    data: &[u8],
-    codec: Codec,
-    sync: &[u8; SYNC_SIZE],
-    scratch: &mut Vec<u8>,
-) -> Result<()> {
-    let count = i64::try_from(object_count)
-        .map_err(|_| AvroError::new("Avro file block object count too large"))?;
-    let compressed = if codec == Codec::Null {
-        data
-    } else {
-        codec.encode(data, scratch)?;
-        scratch.as_slice()
-    };
-    out.write_long(count);
-    out.write_long(compressed.len() as i64);
-    out.extend_from_slice(compressed);
-    out.extend_from_slice(sync);
-    Ok(())
+impl ContainerWriter {
+    /// A writer whose blocks are compressed with `codec` and end with `sync`.
+    pub fn new(codec: Codec, sync: [u8; SYNC_SIZE]) -> Self {
+        Self {
+            codec,
+            sync,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Appends the file header: magic, metadata (avro.codec, avro.schema, then `metadata` in order), 0, sync.
+    pub fn write_header(
+        &self,
+        out: &mut Vec<u8>,
+        schema_json: &str,
+        metadata: &[(String, String)],
+    ) {
+        out.extend_from_slice(&MAGIC);
+        out.write_long(metadata.len() as i64 + 2);
+        out.write_bytes(CODEC_KEY.as_bytes());
+        out.write_bytes(self.codec.name().as_bytes());
+        out.write_bytes(SCHEMA_KEY.as_bytes());
+        out.write_bytes(schema_json.as_bytes());
+        for (key, value) in metadata {
+            out.write_bytes(key.as_bytes());
+            out.write_bytes(value.as_bytes());
+        }
+        out.write_long(0);
+        out.extend_from_slice(&self.sync);
+    }
+
+    /// Appends one block (count, size, compressed data, sync) holding `object_count` encoded objects.
+    pub fn write_block(&mut self, out: &mut Vec<u8>, object_count: u64, data: &[u8]) -> Result<()> {
+        let count = i64::try_from(object_count)
+            .map_err(|_| AvroError::new("Avro file block object count too large"))?;
+        let compressed = if self.codec == Codec::Null {
+            data
+        } else {
+            self.codec.encode(data, &mut self.scratch)?;
+            self.scratch.as_slice()
+        };
+        out.write_long(count);
+        out.write_long(compressed.len() as i64);
+        out.extend_from_slice(compressed);
+        out.extend_from_slice(&self.sync);
+        Ok(())
+    }
 }
 
 /// A sync marker that differs between files.
@@ -287,7 +297,7 @@ mod tests {
     #[test]
     fn header_size_matches_avro_c() {
         let mut out = Vec::new();
-        write_header(&mut out, SCHEMA, Codec::Null, &[], &SYNC);
+        ContainerWriter::new(Codec::Null, SYNC).write_header(&mut out, SCHEMA, &[]);
         assert_eq!(out.len(), 138);
     }
 
@@ -424,7 +434,7 @@ mod tests {
 
     fn file_with_blocks(blocks: &[(i64, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
-        write_header(&mut out, "\"int\"", Codec::Null, &[], &SYNC);
+        ContainerWriter::new(Codec::Null, SYNC).write_header(&mut out, "\"int\"", &[]);
         for (count, data) in blocks {
             out.write_long(*count);
             out.write_long(data.len() as i64);
@@ -528,8 +538,10 @@ mod tests {
     #[test]
     fn decode_block_errors_are_prefixed() {
         let mut data = Vec::new();
-        write_header(&mut data, "\"int\"", Codec::Snappy, &[], &SYNC);
-        write_block(&mut data, 1, b"", Codec::Null, &SYNC, &mut Vec::new()).unwrap();
+        ContainerWriter::new(Codec::Snappy, SYNC).write_header(&mut data, "\"int\"", &[]);
+        ContainerWriter::new(Codec::Null, SYNC)
+            .write_block(&mut data, 1, b"")
+            .unwrap();
         let info = FileInfo::parse(&data).unwrap();
         assert_eq!(
             info.decode_block(&data, &info.blocks[0], &mut Vec::new())
@@ -542,13 +554,14 @@ mod tests {
     #[test]
     fn write_block_layout() {
         let mut out = Vec::new();
-        let mut scratch = Vec::new();
-        write_block(&mut out, 2, b"\x02\x04", Codec::Null, &SYNC, &mut scratch).unwrap();
+        let mut writer = ContainerWriter::new(Codec::Null, SYNC);
+        writer.write_block(&mut out, 2, b"\x02\x04").unwrap();
         let mut expected = vec![0x04, 0x04, 0x02, 0x04];
         expected.extend_from_slice(&SYNC);
         assert_eq!(out, expected);
         assert_eq!(
-            write_block(&mut out, u64::MAX, b"", Codec::Null, &SYNC, &mut scratch)
+            writer
+                .write_block(&mut out, u64::MAX, b"")
                 .unwrap_err()
                 .message,
             "Avro file block object count too large"
@@ -559,7 +572,7 @@ mod tests {
     fn header_layout() {
         let mut out = Vec::new();
         let metadata = [("k".to_owned(), "v".to_owned())];
-        write_header(&mut out, "\"int\"", Codec::Deflate, &metadata, &SYNC);
+        ContainerWriter::new(Codec::Deflate, SYNC).write_header(&mut out, "\"int\"", &metadata);
         let mut expected = MAGIC.to_vec();
         expected.write_long(3);
         entry(&mut expected, b"avro.codec", b"deflate");

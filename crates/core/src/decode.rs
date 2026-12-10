@@ -75,7 +75,7 @@ fn read_block_count(
     decoder: &mut Decoder<'_>,
     messages: &BlockMessages,
     item_size: usize,
-    items: &mut u64,
+    items_before: u64,
 ) -> AvroResult<u64> {
     let count = decoder.read_long().prefixed(messages.count)?;
     if count < 0 {
@@ -85,7 +85,7 @@ fn read_block_count(
         decoder.read_long().prefixed(messages.size)?;
     }
     let count = count.unsigned_abs();
-    *items = items.saturating_add(count);
+    let items = items_before.saturating_add(count);
     match decoder.remaining().checked_div(item_size) {
         Some(limit) if count > limit as u64 => Err(AvroError::new(format!(
             "Avro block count {count} exceeds the remaining {} bytes",
@@ -94,10 +94,29 @@ fn read_block_count(
         None if count > MAX_ZERO_WIDTH_ITEMS => Err(AvroError::new(format!(
             "Avro block count {count} exceeds the limit of {MAX_ZERO_WIDTH_ITEMS} zero-size items per block"
         ))),
-        None if *items > MAX_ZERO_WIDTH_ITEMS => Err(AvroError::new(format!(
+        None if items > MAX_ZERO_WIDTH_ITEMS => Err(AvroError::new(format!(
             "Avro array or map holds more than {MAX_ZERO_WIDTH_ITEMS} zero-size items"
         ))),
         _ => Ok(count),
+    }
+}
+
+fn read_blocks<'d>(
+    decoder: &mut Decoder<'d>,
+    messages: &BlockMessages,
+    item_size: usize,
+    mut read_item: impl FnMut(&mut Decoder<'d>) -> Result<()>,
+) -> Result<()> {
+    let mut items = 0;
+    loop {
+        let count = read_block_count(decoder, messages, item_size, items)?;
+        if count == 0 {
+            return Ok(());
+        }
+        items = items.saturating_add(count);
+        for _ in 0..count {
+            read_item(decoder)?;
+        }
     }
 }
 
@@ -234,9 +253,7 @@ enum Data {
     },
     Map {
         entries: Vec<ListIndex>,
-        keys: Box<Column>,
-        values: Box<Column>,
-        entry_size: usize,
+        columns: MapColumns,
     },
     Union {
         members: Vec<Option<usize>>,
@@ -380,9 +397,11 @@ impl Column {
             }
             LogicalTypeID::Map => Data::Map {
                 entries: Vec::new(),
-                keys: Box::new(Column::new(&avro_type.children[0].1)?),
-                values: Box::new(Column::new(&avro_type.children[1].1)?),
-                entry_size: 1 + avro_type.children[1].1.min_size,
+                columns: MapColumns {
+                    keys: Box::new(Column::new(&avro_type.children[0].1)?),
+                    values: Box::new(Column::new(&avro_type.children[1].1)?),
+                    entry_size: 1 + avro_type.children[1].1.min_size,
+                },
             },
             LogicalTypeID::Union => match avro_type.non_null_member_count() {
                 0 => Data::Null {
@@ -461,15 +480,10 @@ impl Column {
                 entries.clear();
                 child.clear();
             }
-            Data::Map {
-                entries,
-                keys,
-                values,
-                ..
-            } => {
+            Data::Map { entries, columns } => {
                 entries.clear();
-                keys.clear();
-                values.clear();
+                columns.keys.clear();
+                columns.values.clear();
             }
             Data::Union { tags, children, .. } => {
                 tags.clear();
@@ -507,7 +521,9 @@ impl Column {
             Data::List { entries, child, .. } => {
                 entries.push(ListIndex::new(child.len() as u64, 0))
             }
-            Data::Map { entries, keys, .. } => entries.push(ListIndex::new(keys.len() as u64, 0)),
+            Data::Map { entries, columns } => {
+                entries.push(ListIndex::new(columns.keys.len() as u64, 0))
+            }
             Data::Union { tags, children, .. } => {
                 tags.push(0);
                 children.iter_mut().for_each(Column::push_null);
@@ -661,32 +677,16 @@ impl Column {
                 item_size,
             } => {
                 let offset = child.len();
-                let mut items = 0;
-                loop {
-                    let count = read_block_count(decoder, &ARRAY_BLOCK, *item_size, &mut items)?;
-                    if count == 0 {
-                        break;
+                read_blocks(decoder, &ARRAY_BLOCK, *item_size, |decoder| {
+                    if *map {
+                        child.read_map_item(decoder)
+                    } else {
+                        child.read(decoder)
                     }
-                    for _ in 0..count {
-                        if *map {
-                            child.read_map_item(decoder)?;
-                        } else {
-                            child.read(decoder)?;
-                        }
-                    }
-                }
+                })?;
                 entries.push(ListIndex::new(offset as u64, (child.len() - offset) as u64));
             }
-            Data::Map {
-                entries,
-                keys,
-                values,
-                entry_size,
-            } => {
-                let offset = keys.len();
-                read_map(decoder, offset, keys, values, *entry_size)?;
-                entries.push(ListIndex::new(offset as u64, (keys.len() - offset) as u64));
-            }
+            Data::Map { entries, columns } => entries.push(columns.read(decoder)?),
             Data::Union {
                 members,
                 tags,
@@ -820,56 +820,58 @@ impl Column {
     }
 }
 
-// A key that repeats keeps its first position and its last value, like it does in avro-c's in-memory map.
-fn read_map(
-    decoder: &mut Decoder<'_>,
-    offset: usize,
-    keys: &mut Column,
-    values: &mut Column,
+#[derive(Debug)]
+struct MapColumns {
+    keys: Box<Column>,
+    values: Box<Column>,
     entry_size: usize,
-) -> Result<()> {
-    let mut index: Option<HashMap<Vec<u8>, usize>> = None;
-    let mut items = 0;
-    loop {
-        let count = read_block_count(decoder, &MAP_BLOCK, entry_size, &mut items)?;
-        if count == 0 {
-            return Ok(());
-        }
-        for _ in 0..count {
+}
+
+impl MapColumns {
+    // A key that repeats keeps its first position and its last value, like it does in avro-c's in-memory map.
+    fn read(&mut self, decoder: &mut Decoder<'_>) -> Result<ListIndex> {
+        let offset = self.keys.len();
+        let mut index: Option<HashMap<Vec<u8>, usize>> = None;
+        read_blocks(decoder, &MAP_BLOCK, self.entry_size, |decoder| {
             let raw_key = decoder.read_bytes().prefixed("Cannot read map key: ")?;
             // Keys are C strings to avro-c, which ends them at the first NUL
             let key = raw_key.split(|byte| *byte == 0).next().unwrap_or_default();
             if std::str::from_utf8(key).is_err() {
                 return Err(invalid_string());
             }
-            let entries = keys.len() - offset;
+            let entries = self.keys.len() - offset;
             if entries == MAP_HASH_THRESHOLD && index.is_none() {
                 index = Some(
-                    (offset..keys.len())
-                        .map(|row| (keys.key(row).to_vec(), row))
+                    (offset..self.keys.len())
+                        .map(|row| (self.keys.key(row).to_vec(), row))
                         .collect(),
                 );
             }
             let existing = match &index {
                 Some(index) => index.get(key).copied(),
-                None => (offset..keys.len()).find(|row| keys.key(*row) == key),
+                None => (offset..self.keys.len()).find(|row| self.keys.key(*row) == key),
             };
             match existing {
                 Some(row) => {
-                    let end = values.len();
-                    values.read(decoder)?;
-                    values.move_row(end, row);
-                    values.truncate(end);
+                    let end = self.values.len();
+                    self.values.read(decoder)?;
+                    self.values.move_row(end, row);
+                    self.values.truncate(end);
                 }
                 None => {
                     if let Some(index) = &mut index {
-                        index.insert(key.to_vec(), keys.len());
+                        index.insert(key.to_vec(), self.keys.len());
                     }
-                    keys.push_key(key);
-                    values.read(decoder)?;
+                    self.keys.push_key(key);
+                    self.values.read(decoder)?;
                 }
             }
-        }
+            Ok(())
+        })?;
+        Ok(ListIndex::new(
+            offset as u64,
+            (self.keys.len() - offset) as u64,
+        ))
     }
 }
 
@@ -903,30 +905,16 @@ pub fn skip(avro_type: &AvroType, decoder: &mut Decoder<'_>) -> Result<()> {
         }
         AvroKind::Array => {
             let item = &avro_type.children[0].1;
-            let mut items = 0;
-            loop {
-                let count = read_block_count(decoder, &ARRAY_BLOCK, item.min_size, &mut items)?;
-                if count == 0 {
-                    break;
-                }
-                for _ in 0..count {
-                    skip(item, decoder)?;
-                }
-            }
+            read_blocks(decoder, &ARRAY_BLOCK, item.min_size, |decoder| {
+                skip(item, decoder)
+            })?;
         }
         AvroKind::Map => {
             let value = &avro_type.children[1].1;
-            let mut items = 0;
-            loop {
-                let count = read_block_count(decoder, &MAP_BLOCK, 1 + value.min_size, &mut items)?;
-                if count == 0 {
-                    break;
-                }
-                for _ in 0..count {
-                    decoder.read_bytes().prefixed("Cannot read map key: ")?;
-                    skip(value, decoder)?;
-                }
-            }
+            read_blocks(decoder, &MAP_BLOCK, 1 + value.min_size, |decoder| {
+                decoder.read_bytes().prefixed("Cannot read map key: ")?;
+                skip(value, decoder)
+            })?;
         }
         AvroKind::Union => {
             let branch = read_union_branch(decoder, avro_type.children.len())?;
@@ -1135,9 +1123,7 @@ macro_rules! fill_vector {
                 }
                 Data::Map {
                     entries,
-                    keys,
-                    values,
-                    ..
+                    columns: MapColumns { keys, values, .. },
                 } => {
                     let mut vector = vector.cast::<Map<Unknown, Unknown>>()?;
                     // SAFETY: every entry of the child is written below.

@@ -103,6 +103,25 @@ fn verify_enum_symbol(symbol: &str) -> Result<()> {
     Ok(())
 }
 
+fn sanitize_field_name(name: &str) -> Result<String> {
+    if name.is_empty() {
+        return Err(invalid_input("Cannot sanitize an empty Avro field name"));
+    }
+    // Iceberg's escaping for ASCII; UTF-8 bytes are escaped too, as Avro identifiers are ASCII only.
+    let mut result = String::with_capacity(name.len());
+    for (index, c) in name.bytes().enumerate() {
+        if c.is_ascii_alphabetic() || c == b'_' || (index > 0 && c.is_ascii_digit()) {
+            result.push(char::from(c));
+        } else if c.is_ascii_digit() {
+            result.push('_');
+            result.push(char::from(c));
+        } else {
+            result.push_str(&format!("_x{c:X}"));
+        }
+    }
+    Ok(result)
+}
+
 fn make_nullable(avro_type: Json) -> Json {
     match avro_type {
         // A union cannot hold null twice, nor nest in another union.
@@ -176,21 +195,14 @@ impl<'a> SchemaGenerator<'a> {
         Ok(self.unique_name(&name))
     }
 
-    fn set_name(
-        &mut self,
-        object: &mut Map<String, Json>,
-        base: &str,
-        preset: Option<&str>,
-    ) -> Result<()> {
-        let name = match preset {
+    fn type_name(&mut self, base: &str, preset: Option<&str>) -> Result<String> {
+        match preset {
             Some(preset) => {
                 verify_avro_name(preset)?;
-                self.unique_name(preset)
+                Ok(self.unique_name(preset))
             }
-            None => self.generate_name(base)?,
-        };
-        object.insert("name".to_owned(), Json::from(name));
-        Ok(())
+            None => self.generate_name(base),
+        }
     }
 
     fn record(
@@ -210,7 +222,8 @@ impl<'a> SchemaGenerator<'a> {
         let mut object = Map::new();
         object.insert("type".to_owned(), Json::from("record"));
         object.insert("fields".to_owned(), Json::from(fields));
-        self.set_name(&mut object, "record", preset_name)?;
+        let name = self.type_name("record", preset_name)?;
+        object.insert("name".to_owned(), Json::from(name));
         Ok(Json::Object(object))
     }
 
@@ -218,10 +231,21 @@ impl<'a> SchemaGenerator<'a> {
         &mut self,
         fields: impl Iterator<Item = (&'f str, &'f LogicalType, Option<&'f FieldId>)>,
     ) -> Result<Vec<Json>> {
-        let mut field_names = HashMap::new();
+        let mut sanitized_names = HashMap::new();
         let mut result = Vec::new();
         for (name, logical_type, field_id) in fields {
-            result.push(self.struct_field(name, logical_type, field_id, &mut field_names)?);
+            let output_name = if self.sanitize_field_names {
+                let sanitized = sanitize_field_name(name)?;
+                if let Some(existing) = sanitized_names.insert(sanitized.clone(), name) {
+                    return Err(binder(format!(
+                        "SANITIZE_FIELD_NAMES maps both '{existing}' and '{name}' to '{sanitized}' in the same Avro record"
+                    )));
+                }
+                sanitized
+            } else {
+                name.to_owned()
+            };
+            result.push(self.struct_field(output_name, logical_type, field_id)?);
         }
         Ok(result)
     }
@@ -345,51 +369,18 @@ impl<'a> SchemaGenerator<'a> {
             },
         }
         if is_named(id) {
-            self.set_name(&mut object, avro_type, preset_name)?;
+            let name = self.type_name(avro_type, preset_name)?;
+            object.insert("name".to_owned(), Json::from(name));
         }
         Ok(Json::Object(object))
     }
 
-    fn sanitize_field_name(
-        &self,
-        name: &str,
-        field_names: &mut HashMap<String, String>,
-    ) -> Result<String> {
-        if !self.sanitize_field_names {
-            return Ok(name.to_owned());
-        }
-        if name.is_empty() {
-            return Err(invalid_input("Cannot sanitize an empty Avro field name"));
-        }
-        // Iceberg's escaping for ASCII; UTF-8 bytes are escaped too, as Avro identifiers are ASCII only.
-        let mut result = String::with_capacity(name.len());
-        for (index, c) in name.bytes().enumerate() {
-            if c.is_ascii_alphabetic() || c == b'_' || (index > 0 && c.is_ascii_digit()) {
-                result.push(char::from(c));
-            } else if c.is_ascii_digit() {
-                result.push('_');
-                result.push(char::from(c));
-            } else {
-                result.push_str(&format!("_x{c:X}"));
-            }
-        }
-        if let Some(existing) = field_names.get(&result) {
-            return Err(binder(format!(
-                "SANITIZE_FIELD_NAMES maps both '{existing}' and '{name}' to '{result}' in the same Avro record"
-            )));
-        }
-        field_names.insert(result.clone(), name.to_owned());
-        Ok(result)
-    }
-
     fn struct_field(
         &mut self,
-        name: &str,
+        output_name: String,
         logical_type: &LogicalType,
         field_id: Option<&FieldId>,
-        field_names: &mut HashMap<String, String>,
     ) -> Result<Json> {
-        let output_name = self.sanitize_field_name(name, field_names)?;
         let schema_name = match field_id {
             Some(field_id) if logical_type.id()? == LogicalTypeID::Struct => {
                 format!("r{}", field_id.field_id()?)

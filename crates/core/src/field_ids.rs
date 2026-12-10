@@ -70,16 +70,11 @@ pub fn parse_field_ids(
         }
         name_to_type.push((name.to_ascii_lowercase(), logical_type.clone()));
     }
-    let mut result = ChildFieldIds::default();
-    let mut unique_field_ids = HashSet::new();
-    parse_children(
+    FieldIdParser {
         context,
-        input,
-        &mut result,
-        &mut unique_field_ids,
-        &name_to_type,
-    )?;
-    Ok(result)
+        unique_field_ids: HashSet::new(),
+    }
+    .parse_children(input, &name_to_type)
 }
 
 fn child_name_to_type(logical_type: &LogicalType) -> Result<Vec<(String, LogicalType)>> {
@@ -109,98 +104,107 @@ fn non_null<T>(value: Option<T>, column: &str) -> Result<T> {
     value.ok_or_else(|| invalid_input(format!("FIELD_IDS of column \"{column}\" can not be NULL")))
 }
 
-fn parse_children(
-    context: &Context,
-    field_ids_value: &Value,
-    field_ids: &mut ChildFieldIds,
-    unique_field_ids: &mut HashSet<i32>,
-    name_to_type: &[(String, LogicalType)],
-) -> Result<()> {
-    let struct_type = field_ids_value.logical_type()?;
-    if struct_type.id()? != LogicalTypeID::Struct {
-        return Err(binder(format!(
-            "Expected FIELD_IDS to be a STRUCT, e.g., {{col1: 42, col2: {{{DUCKDB_FIELD_ID}: 43, nested_col: 44}}, col3: 44}}"
-        )));
-    }
-    for (index, (name, _)) in struct_type.get_params()?.into_iter().enumerate() {
-        let col_name = name.to_ascii_lowercase();
-        if col_name == DUCKDB_FIELD_ID || col_name == DUCKDB_NULLABLE_ID {
-            continue;
-        }
-        let Some((_, col_type)) = name_to_type.iter().find(|(name, _)| *name == col_name) else {
-            let names = name_to_type
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+struct FieldIdParser<'c> {
+    context: &'c Context,
+    unique_field_ids: HashSet<i32>,
+}
+
+impl FieldIdParser<'_> {
+    fn parse_children(
+        &mut self,
+        field_ids_value: &Value,
+        name_to_type: &[(String, LogicalType)],
+    ) -> Result<ChildFieldIds> {
+        let struct_type = field_ids_value.logical_type()?;
+        if struct_type.id()? != LogicalTypeID::Struct {
             return Err(binder(format!(
-                "Column name \"{col_name}\" specified in FIELD_IDS not found. Consider using WRITE_PARTITION_COLUMNS if this column is a partition column. Available column names: [{names}]"
+                "Expected FIELD_IDS to be a STRUCT, e.g., {{col1: 42, col2: {{{DUCKDB_FIELD_ID}: 43, nested_col: 44}}, col3: 44}}"
             )));
-        };
-
-        let child_value = field_ids_value.get_child(index)?;
-        let child_type = child_value.logical_type()?;
-        let mut field_id_value = None;
-        let mut nullable_value = None;
-        let mut has_child_field_ids = false;
-        if child_type.id()? == LogicalTypeID::Struct {
-            for (nested_index, (nested_name, _)) in child_type.get_params()?.into_iter().enumerate()
-            {
-                if nested_name == DUCKDB_FIELD_ID {
-                    field_id_value = Some(child_value.get_child(nested_index)?);
-                } else if nested_name == DUCKDB_NULLABLE_ID {
-                    nullable_value = Some(child_value.get_child(nested_index)?);
-                } else {
-                    has_child_field_ids = true;
-                }
-            }
-        } else {
-            field_id_value = Some(field_ids_value.get_child(index)?);
         }
-
-        let mut field_id = FieldId::default();
-        if let Some(field_id_value) = field_id_value {
-            let integer =
-                LogicalType::create_from_id(context, LogicalTypeID::Integer, Parameters::None)?;
-            let id = non_null(
-                field_id_value.cast(context, &integer)?.get::<i32>()?,
-                &col_name,
-            )?;
-            if !unique_field_ids.insert(id) {
-                return Err(binder(format!(
-                    "Duplicate field_id {id} found in FIELD_IDS"
-                )));
+        let mut field_ids = ChildFieldIds::default();
+        for (index, (name, _)) in struct_type.get_params()?.into_iter().enumerate() {
+            let col_name = name.to_ascii_lowercase();
+            if col_name == DUCKDB_FIELD_ID || col_name == DUCKDB_NULLABLE_ID {
+                continue;
             }
-            field_id.id = Some(id);
-            if let Some(nullable_value) = nullable_value {
-                let boolean =
-                    LogicalType::create_from_id(context, LogicalTypeID::Boolean, Parameters::None)?;
-                field_id.nullable = non_null(
-                    nullable_value.cast(context, &boolean)?.get::<bool>()?,
+            let Some((_, col_type)) = name_to_type.iter().find(|(name, _)| *name == col_name)
+            else {
+                let names = name_to_type
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(binder(format!(
+                    "Column name \"{col_name}\" specified in FIELD_IDS not found. Consider using WRITE_PARTITION_COLUMNS if this column is a partition column. Available column names: [{names}]"
+                )));
+            };
+
+            let child_value = field_ids_value.get_child(index)?;
+            let child_type = child_value.logical_type()?;
+            let mut field_id_value = None;
+            let mut nullable_value = None;
+            let mut has_child_field_ids = false;
+            if child_type.id()? == LogicalTypeID::Struct {
+                for (nested_index, (nested_name, _)) in
+                    child_type.get_params()?.into_iter().enumerate()
+                {
+                    if nested_name == DUCKDB_FIELD_ID {
+                        field_id_value = Some(child_value.get_child(nested_index)?);
+                    } else if nested_name == DUCKDB_NULLABLE_ID {
+                        nullable_value = Some(child_value.get_child(nested_index)?);
+                    } else {
+                        has_child_field_ids = true;
+                    }
+                }
+            } else {
+                field_id_value = Some(field_ids_value.get_child(index)?);
+            }
+
+            let mut field_id = FieldId::default();
+            if let Some(field_id_value) = field_id_value {
+                let integer = LogicalType::create_from_id(
+                    self.context,
+                    LogicalTypeID::Integer,
+                    Parameters::None,
+                )?;
+                let id = non_null(
+                    field_id_value.cast(self.context, &integer)?.get::<i32>()?,
                     &col_name,
                 )?;
+                if !self.unique_field_ids.insert(id) {
+                    return Err(binder(format!(
+                        "Duplicate field_id {id} found in FIELD_IDS"
+                    )));
+                }
+                field_id.id = Some(id);
+                if let Some(nullable_value) = nullable_value {
+                    let boolean = LogicalType::create_from_id(
+                        self.context,
+                        LogicalTypeID::Boolean,
+                        Parameters::None,
+                    )?;
+                    field_id.nullable = non_null(
+                        nullable_value.cast(self.context, &boolean)?.get::<bool>()?,
+                        &col_name,
+                    )?;
+                }
             }
-        }
-        let entry = field_ids.ids.entry(col_name.clone()).or_insert(field_id);
 
-        if has_child_field_ids {
-            if !matches!(
-                col_type.id()?,
-                LogicalTypeID::List | LogicalTypeID::Map | LogicalTypeID::Struct
-            ) {
-                return Err(binder(format!(
-                    "Column \"{col_name}\" with type \"{}\" cannot have a nested FIELD_IDS specification",
-                    col_type.name()?
-                )));
+            if has_child_field_ids {
+                if !matches!(
+                    col_type.id()?,
+                    LogicalTypeID::List | LogicalTypeID::Map | LogicalTypeID::Struct
+                ) {
+                    return Err(binder(format!(
+                        "Column \"{col_name}\" with type \"{}\" cannot have a nested FIELD_IDS specification",
+                        col_type.name()?
+                    )));
+                }
+                field_id.children =
+                    self.parse_children(&child_value, &child_name_to_type(col_type)?)?;
             }
-            parse_children(
-                context,
-                &child_value,
-                &mut entry.children,
-                unique_field_ids,
-                &child_name_to_type(col_type)?,
-            )?;
+            field_ids.ids.entry(col_name).or_insert(field_id);
         }
+        Ok(field_ids)
     }
-    Ok(())
 }

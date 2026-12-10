@@ -342,135 +342,146 @@ fn primitive(node: &Node) -> Result<AvroType> {
 
 /// Converts the Avro schema node `id` into the type tree it is read with.
 pub fn transform_schema(schema: &Schema, id: NodeId) -> Result<AvroType> {
-    transform_node(schema, id, &mut TransformState::default())
+    TypeTransformer::new(schema).transform_node(id)
 }
 
 // Named types can be referenced any number of times, so a small schema can expand into a huge or very deep tree.
 const MAX_TYPE_DEPTH: usize = 128;
 const MAX_TYPE_NODES: usize = 100_000;
 
-#[derive(Default)]
-struct TransformState {
+struct TypeTransformer<'s> {
+    schema: &'s Schema,
     parent_records: Vec<NodeId>,
     depth: usize,
     nodes: usize,
 }
 
-fn transform_node(schema: &Schema, id: NodeId, state: &mut TransformState) -> Result<AvroType> {
-    state.nodes += 1;
-    if state.nodes > MAX_TYPE_NODES {
-        return Err(invalid_input("Avro schema expands into too many types"));
+impl<'s> TypeTransformer<'s> {
+    fn new(schema: &'s Schema) -> Self {
+        Self {
+            schema,
+            parent_records: Vec::new(),
+            depth: 0,
+            nodes: 0,
+        }
     }
-    if state.depth == MAX_TYPE_DEPTH {
-        return Err(invalid_input("Avro schema is nested too deeply"));
-    }
-    state.depth += 1;
-    let result = transform_kind(schema, id, state);
-    state.depth -= 1;
-    let mut result = result?;
-    result.min_size = match result.kind {
-        AvroKind::Null => 0,
-        AvroKind::Float => 4,
-        AvroKind::Double => 8,
-        AvroKind::Fixed => result.fixed_size,
-        AvroKind::Record => result
-            .children
-            .iter()
-            .map(|(_, child)| child.min_size)
-            .sum(),
-        _ => 1,
-    };
-    Ok(result)
-}
 
-fn transform_kind(schema: &Schema, id: NodeId, state: &mut TransformState) -> Result<AvroType> {
-    let node = schema.node(id);
-    Ok(match node {
-        Node::Null => AvroType::new(AvroKind::Null, LogicalTypeID::SqlNull),
-        Node::Boolean(_)
-        | Node::Int(_)
-        | Node::Long { .. }
-        | Node::Float(_)
-        | Node::Double(_)
-        | Node::Bytes(_)
-        | Node::String(_)
-        | Node::Fixed { .. } => primitive(node)?,
-        Node::Union { branches } => {
-            let mut result = AvroType::new(AvroKind::Union, LogicalTypeID::Union);
-            let mut member_count = 0;
-            for (index, branch) in branches.iter().enumerate() {
-                let child = transform_node(schema, *branch, state)?;
-                if child.type_id == LogicalTypeID::SqlNull {
-                    result.union_members.push(None);
+    fn transform_node(&mut self, id: NodeId) -> Result<AvroType> {
+        self.nodes += 1;
+        if self.nodes > MAX_TYPE_NODES {
+            return Err(invalid_input("Avro schema expands into too many types"));
+        }
+        if self.depth == MAX_TYPE_DEPTH {
+            return Err(invalid_input("Avro schema is nested too deeply"));
+        }
+        self.depth += 1;
+        let result = self.transform_kind(id);
+        self.depth -= 1;
+        let mut result = result?;
+        result.min_size = match result.kind {
+            AvroKind::Null => 0,
+            AvroKind::Float => 4,
+            AvroKind::Double => 8,
+            AvroKind::Fixed => result.fixed_size,
+            AvroKind::Record => result
+                .children
+                .iter()
+                .map(|(_, child)| child.min_size)
+                .sum(),
+            _ => 1,
+        };
+        Ok(result)
+    }
+
+    fn transform_kind(&mut self, id: NodeId) -> Result<AvroType> {
+        let node = self.schema.node(id);
+        Ok(match node {
+            Node::Null => AvroType::new(AvroKind::Null, LogicalTypeID::SqlNull),
+            Node::Boolean(_)
+            | Node::Int(_)
+            | Node::Long { .. }
+            | Node::Float(_)
+            | Node::Double(_)
+            | Node::Bytes(_)
+            | Node::String(_)
+            | Node::Fixed { .. } => primitive(node)?,
+            Node::Union { branches } => {
+                let mut result = AvroType::new(AvroKind::Union, LogicalTypeID::Union);
+                let mut member_count = 0;
+                for (index, branch) in branches.iter().enumerate() {
+                    let child = self.transform_node(*branch)?;
+                    if child.type_id == LogicalTypeID::SqlNull {
+                        result.union_members.push(None);
+                    } else {
+                        result.union_members.push(Some(member_count));
+                        member_count += 1;
+                    }
+                    result.children.push((format!("u{index}"), child));
+                }
+                result
+            }
+            Node::Record { name, fields, .. } => {
+                if self.parent_records.contains(&id) {
+                    return Err(invalid_input(format!(
+                        "Recursive Avro types not supported: {name}"
+                    )));
+                }
+                if fields.is_empty() {
+                    // Kept as a marker, so that the offsets of the fields around it stay right
+                    return Ok(AvroType::new(AvroKind::Record, LogicalTypeID::SqlNull));
+                }
+                self.parent_records.push(id);
+                let mut result = AvroType::new(AvroKind::Record, LogicalTypeID::Struct);
+                for field in fields {
+                    let mut child = self.transform_node(field.schema)?;
+                    child.field_id = field.field_id;
+                    if field.name.is_empty() {
+                        return Err(invalid_input("Empty avro field name"));
+                    }
+                    result.children.push((field.name.clone(), child));
+                }
+                self.parent_records.pop();
+                result
+            }
+            Node::Enum { symbols, .. } => {
+                let mut result = AvroType::new(AvroKind::Enum, LogicalTypeID::Enum);
+                result.enum_symbols = symbols.clone();
+                result
+            }
+            Node::Array {
+                items,
+                element_id,
+                logical_type,
+            } => {
+                let mut child = self.transform_node(*items)?;
+                child.field_id = *element_id;
+                let is_map = logical_type.as_deref() == Some("map");
+                let type_id = if is_map {
+                    LogicalTypeID::Map
                 } else {
-                    result.union_members.push(Some(member_count));
-                    member_count += 1;
-                }
-                result.children.push((format!("u{index}"), child));
+                    LogicalTypeID::List
+                };
+                let mut result = AvroType::new(AvroKind::Array, type_id);
+                result.children.push(("list_entry".to_owned(), child));
+                result
             }
-            result
-        }
-        Node::Record { name, fields, .. } => {
-            if state.parent_records.contains(&id) {
-                return Err(invalid_input(format!(
-                    "Recursive Avro types not supported: {name}"
-                )));
+            Node::Map {
+                values,
+                key_id,
+                value_id,
+            } => {
+                let mut key = AvroType::new(AvroKind::String, LogicalTypeID::Varchar);
+                key.field_id = *key_id;
+                let mut value = self.transform_node(*values)?;
+                value.field_id = *value_id;
+                let mut result = AvroType::new(AvroKind::Map, LogicalTypeID::Map);
+                result.children.push(("key_entry".to_owned(), key));
+                result.children.push(("value_entry".to_owned(), value));
+                result
             }
-            if fields.is_empty() {
-                // Kept as a marker, so that the offsets of the fields around it stay right
-                return Ok(AvroType::new(AvroKind::Record, LogicalTypeID::SqlNull));
-            }
-            state.parent_records.push(id);
-            let mut result = AvroType::new(AvroKind::Record, LogicalTypeID::Struct);
-            for field in fields {
-                let mut child = transform_node(schema, field.schema, state)?;
-                child.field_id = field.field_id;
-                if field.name.is_empty() {
-                    return Err(invalid_input("Empty avro field name"));
-                }
-                result.children.push((field.name.clone(), child));
-            }
-            state.parent_records.pop();
-            result
-        }
-        Node::Enum { symbols, .. } => {
-            let mut result = AvroType::new(AvroKind::Enum, LogicalTypeID::Enum);
-            result.enum_symbols = symbols.clone();
-            result
-        }
-        Node::Array {
-            items,
-            element_id,
-            logical_type,
-        } => {
-            let mut child = transform_node(schema, *items, state)?;
-            child.field_id = *element_id;
-            let is_map = logical_type.as_deref() == Some("map");
-            let type_id = if is_map {
-                LogicalTypeID::Map
-            } else {
-                LogicalTypeID::List
-            };
-            let mut result = AvroType::new(AvroKind::Array, type_id);
-            result.children.push(("list_entry".to_owned(), child));
-            result
-        }
-        Node::Map {
-            values,
-            key_id,
-            value_id,
-        } => {
-            let mut key = AvroType::new(AvroKind::String, LogicalTypeID::Varchar);
-            key.field_id = *key_id;
-            let mut value = transform_node(schema, *values, state)?;
-            value.field_id = *value_id;
-            let mut result = AvroType::new(AvroKind::Map, LogicalTypeID::Map);
-            result.children.push(("key_entry".to_owned(), key));
-            result.children.push(("value_entry".to_owned(), value));
-            result
-        }
-        Node::Link { target } => transform_node(schema, *target, state)?,
-    })
+            Node::Link { target } => self.transform_node(*target)?,
+        })
+    }
 }
 
 // The SQLNULL type, which the type constructors do not create.

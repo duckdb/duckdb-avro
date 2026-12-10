@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use avro_core::avro::{
     binary::AvroWrite,
     codec::Codec,
-    container::{generate_sync, write_block, write_header},
+    container::{ContainerWriter, generate_sync},
 };
 use duckdb_neo::{
     Parameters, Result,
@@ -23,12 +23,11 @@ struct TempFile(PathBuf);
 
 impl TempFile {
     fn new(name: &str, schema: &str, blocks: &[(u64, Vec<u8>)]) -> TempFile {
-        let sync = generate_sync();
+        let mut writer = ContainerWriter::new(Codec::Null, generate_sync());
         let mut out = Vec::new();
-        write_header(&mut out, schema, Codec::Null, &[], &sync);
-        let mut scratch = Vec::new();
+        writer.write_header(&mut out, schema, &[]);
         for (count, data) in blocks {
-            write_block(&mut out, *count, data, Codec::Null, &sync, &mut scratch).unwrap();
+            writer.write_block(&mut out, *count, data).unwrap();
         }
         let path =
             std::env::temp_dir().join(format!("avro_core_{name}_{}.avro", std::process::id()));

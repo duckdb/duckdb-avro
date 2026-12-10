@@ -495,13 +495,11 @@ fn timestamp_ms_is_written_as_millis() -> Result<()> {
 }
 
 fn record_names(schema: &str) -> Vec<String> {
-    let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
-    let mut names = Vec::new();
-    collect_record_names(&schema, &mut names);
-    names
+    json_record_names(&serde_json::from_str(schema).unwrap())
 }
 
-fn collect_record_names(json: &serde_json::Value, names: &mut Vec<String>) {
+fn json_record_names(json: &serde_json::Value) -> Vec<String> {
+    let mut names = Vec::new();
     match json {
         serde_json::Value::Object(object) => {
             if let (Some(kind), Some(name)) = (object.get("type"), object.get("name"))
@@ -511,17 +509,18 @@ fn collect_record_names(json: &serde_json::Value, names: &mut Vec<String>) {
             }
             for key in ["type", "fields", "items"] {
                 if let Some(child) = object.get(key) {
-                    collect_record_names(child, names);
+                    names.extend(json_record_names(child));
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_record_names(item, names);
+                names.extend(json_record_names(item));
             }
         }
         _ => {}
     }
+    names
 }
 
 #[test]
