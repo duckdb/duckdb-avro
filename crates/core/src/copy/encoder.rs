@@ -135,87 +135,11 @@ impl ColumnEncoder {
             LogicalTypeID::TimestampTz => EncoderKind::TimestampTz,
             LogicalTypeID::TimestampTzNs => EncoderKind::TimestampTzNs,
             LogicalTypeID::Uuid => EncoderKind::Uuid,
-            LogicalTypeID::Decimal => {
-                let Node::Fixed {
-                    size: fixed_size, ..
-                } = schema.node(node)
-                else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let width = DecimalSignature::from_logical_type(logical_type)?.width;
-                let size = decimal_fixed_size(width)?;
-                if *fixed_size != size as i64 {
-                    return Err(schema_mismatch(logical_type));
-                }
-                EncoderKind::Decimal { width, size }
-            }
-            LogicalTypeID::Struct => {
-                let Node::Record { fields, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let children = logical_type
-                    .struct_children()?
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, (name, _))| name != EMPTY_STRUCT_MARKER)
-                    .collect::<Vec<_>>();
-                if children.len() != fields.len() {
-                    return Err(schema_mismatch(logical_type));
-                }
-                let encoders = children
-                    .into_iter()
-                    .zip(fields)
-                    .map(|((index, (_, child_type)), field)| {
-                        Ok((
-                            index,
-                            ColumnEncoder::new(&child_type, schema, field.schema)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                EncoderKind::Struct(encoders)
-            }
-            LogicalTypeID::List => {
-                let Node::Array { items, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                EncoderKind::List(Box::new(ColumnEncoder::new(
-                    &logical_type.type_param(0)?,
-                    schema,
-                    *items,
-                )?))
-            }
-            LogicalTypeID::Map => {
-                let Node::Array { items, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let Node::Record { fields, .. } = schema.node(schema.resolve(*items)) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let [key, value] = fields.as_slice() else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                EncoderKind::Map {
-                    key: Box::new(ColumnEncoder::new(
-                        &logical_type.type_param(0)?,
-                        schema,
-                        key.schema,
-                    )?),
-                    value: Box::new(ColumnEncoder::new(
-                        &logical_type.type_param(1)?,
-                        schema,
-                        value.schema,
-                    )?),
-                }
-            }
-            LogicalTypeID::Enum => {
-                let Node::Enum { symbols, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                if symbols.len() != logical_type.param_count()? {
-                    return Err(schema_mismatch(logical_type));
-                }
-                EncoderKind::Enum(EnumIndexWidth::for_symbol_count(symbols.len()))
-            }
+            LogicalTypeID::Decimal => EncoderKind::decimal(logical_type, schema.node(node))?,
+            LogicalTypeID::Struct => EncoderKind::record(logical_type, schema, node)?,
+            LogicalTypeID::List => EncoderKind::list(logical_type, schema, node)?,
+            LogicalTypeID::Map => EncoderKind::map(logical_type, schema, node)?,
+            LogicalTypeID::Enum => EncoderKind::enumeration(logical_type, schema.node(node))?,
             _ => return Err(schema_mismatch(logical_type)),
         };
         Ok(Self {
@@ -239,6 +163,96 @@ impl ColumnEncoder {
             nullable,
             kind: EncoderKind::Union(members),
         })
+    }
+}
+
+impl EncoderKind {
+    fn decimal(logical_type: &LogicalType, node: &Node) -> Result<Self> {
+        let Node::Fixed {
+            size: fixed_size, ..
+        } = node
+        else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let width = DecimalSignature::from_logical_type(logical_type)?.width;
+        let size = decimal_fixed_size(width)?;
+        if *fixed_size != size as i64 {
+            return Err(schema_mismatch(logical_type));
+        }
+        Ok(EncoderKind::Decimal { width, size })
+    }
+
+    fn record(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
+        let Node::Record { fields, .. } = schema.node(node) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let children = logical_type
+            .struct_children()?
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (name, _))| name != EMPTY_STRUCT_MARKER)
+            .collect::<Vec<_>>();
+        if children.len() != fields.len() {
+            return Err(schema_mismatch(logical_type));
+        }
+        let encoders = children
+            .into_iter()
+            .zip(fields)
+            .map(|((index, (_, child_type)), field)| {
+                Ok((
+                    index,
+                    ColumnEncoder::new(&child_type, schema, field.schema)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(EncoderKind::Struct(encoders))
+    }
+
+    fn list(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
+        let Node::Array { items, .. } = schema.node(node) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        Ok(EncoderKind::List(Box::new(ColumnEncoder::new(
+            &logical_type.type_param(0)?,
+            schema,
+            *items,
+        )?)))
+    }
+
+    fn map(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
+        let Node::Array { items, .. } = schema.node(node) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let Node::Record { fields, .. } = schema.node(schema.resolve(*items)) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let [key, value] = fields.as_slice() else {
+            return Err(schema_mismatch(logical_type));
+        };
+        Ok(EncoderKind::Map {
+            key: Box::new(ColumnEncoder::new(
+                &logical_type.type_param(0)?,
+                schema,
+                key.schema,
+            )?),
+            value: Box::new(ColumnEncoder::new(
+                &logical_type.type_param(1)?,
+                schema,
+                value.schema,
+            )?),
+        })
+    }
+
+    fn enumeration(logical_type: &LogicalType, node: &Node) -> Result<Self> {
+        let Node::Enum { symbols, .. } = node else {
+            return Err(schema_mismatch(logical_type));
+        };
+        if symbols.len() != logical_type.param_count()? {
+            return Err(schema_mismatch(logical_type));
+        }
+        Ok(EncoderKind::Enum(EnumIndexWidth::for_symbol_count(
+            symbols.len(),
+        )))
     }
 }
 
@@ -305,6 +319,20 @@ enum Values<'a> {
         tags: VectorReader<'a, u8>,
         members: Vec<ColumnReader<'a>>,
     },
+}
+
+impl<'a> Values<'a> {
+    fn decimal(vector: &'a Vector<'a, Unknown>, width: u32, size: usize) -> Result<Self> {
+        // The width is at most 38 here: wider DECIMALs have no fixed size
+        Ok(
+            match DecimalStorage::for_width(width).unwrap_or(DecimalStorage::Huge) {
+                DecimalStorage::Short => Values::ShortDecimal(reader(vector)?, size),
+                DecimalStorage::Word => Values::WordDecimal(reader(vector)?, size),
+                DecimalStorage::Long => Values::LongDecimal(reader(vector)?, size),
+                DecimalStorage::Huge => Values::HugeDecimal(reader(vector)?, size),
+            },
+        )
+    }
 }
 
 /// The rows of one (flat) vector, read to be encoded with its column's encoder.
@@ -424,15 +452,7 @@ impl<'a> ColumnReader<'a> {
             EncoderKind::TimestampTz => Values::TimestampTz(reader(vector)?),
             EncoderKind::TimestampTzNs => Values::TimestampTzNs(reader(vector)?),
             EncoderKind::Uuid => Values::Uuid(reader(vector)?),
-            // The width is at most 38 here: wider DECIMALs have no fixed size
-            EncoderKind::Decimal { width, size } => {
-                match DecimalStorage::for_width(*width).unwrap_or(DecimalStorage::Huge) {
-                    DecimalStorage::Short => Values::ShortDecimal(reader(vector)?, *size),
-                    DecimalStorage::Word => Values::WordDecimal(reader(vector)?, *size),
-                    DecimalStorage::Long => Values::LongDecimal(reader(vector)?, *size),
-                    DecimalStorage::Huge => Values::HugeDecimal(reader(vector)?, *size),
-                }
-            }
+            EncoderKind::Decimal { width, size } => Values::decimal(vector, *width, *size)?,
             EncoderKind::Struct(fields) => Values::Struct {
                 rows: reader(vector)?,
                 fields: fields
@@ -555,15 +575,7 @@ impl<'a> ColumnReader<'a> {
                 Ok(())
             }),
             Values::List { rows, items } => self.write(rows.get(row)?, out, |out, entry| {
-                let (offset, length) = entry_range(entry)?;
-                if length > 0 {
-                    out.write_long(entry.length() as i64);
-                }
-                for item in offset..offset + length {
-                    items.encode(item, out)?;
-                }
-                out.write_long(0);
-                Ok(())
+                write_items(out, entry, |item, out| items.encode(item, out))
             }),
             Values::Map {
                 rows,
@@ -571,19 +583,13 @@ impl<'a> ColumnReader<'a> {
                 key,
                 value,
             } => self.write(rows.get(row)?, out, |out, entry| {
-                let (offset, length) = entry_range(entry)?;
-                if length > 0 {
-                    out.write_long(entry.length() as i64);
-                }
-                for item in offset..offset + length {
+                write_items(out, entry, |item, out| {
                     if entries.is_null(item)? {
                         return Err(non_nullable_error("STRUCT"));
                     }
                     key.encode(item, out)?;
-                    value.encode(item, out)?;
-                }
-                out.write_long(0);
-                Ok(())
+                    value.encode(item, out)
+                })
             }),
             Values::Enum(values) => self.write(values.get(row)?, out, |out, index| {
                 out.write_long(i64::from(index));
@@ -593,22 +599,48 @@ impl<'a> ColumnReader<'a> {
                 rows,
                 tags,
                 members,
-            } => {
-                let tag = match tags.get(row)? {
-                    Some(tag) if !rows.is_null(row)? => *tag,
-                    _ => return self.write_null(out),
-                };
-                let member = members.get(usize::from(tag)).ok_or_else(|| {
-                    internal(format!(
-                        "UNION tag {tag} beyond the {} members",
-                        members.len()
-                    ))
-                })?;
-                out.write_long(i64::from(tag) + i64::from(self.encoder.nullable));
-                member.encode(row, out)
-            }
+            } => self.encode_union(rows, tags, members, row, out),
         }
     }
+
+    fn encode_union(
+        &self,
+        rows: &VectorReader<'_, Union>,
+        tags: &VectorReader<'_, u8>,
+        members: &[ColumnReader<'_>],
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let tag = match tags.get(row)? {
+            Some(tag) if !rows.is_null(row)? => *tag,
+            _ => return self.write_null(out),
+        };
+        let member = members.get(usize::from(tag)).ok_or_else(|| {
+            internal(format!(
+                "UNION tag {tag} beyond the {} members",
+                members.len()
+            ))
+        })?;
+        out.write_long(i64::from(tag) + i64::from(self.encoder.nullable));
+        member.encode(row, out)
+    }
+}
+
+// An array or map is one block of all its items, then the empty block that ends it.
+fn write_items(
+    out: &mut Vec<u8>,
+    entry: ListIndex,
+    mut write_item: impl FnMut(usize, &mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let (offset, length) = entry_range(entry)?;
+    if length > 0 {
+        out.write_long(entry.length() as i64);
+    }
+    for item in offset..offset + length {
+        write_item(item, out)?;
+    }
+    out.write_long(0);
+    Ok(())
 }
 
 fn entry_range(entry: ListIndex) -> Result<(usize, usize)> {

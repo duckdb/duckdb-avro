@@ -173,21 +173,12 @@ impl Schema {
             Node::Long {
                 annotation,
                 adjust_to_utc,
-            } => {
-                out.push_str("{\"type\":\"long\"");
-                write_logical_type(annotation, out);
-                if let Some(adjust_to_utc) = adjust_to_utc {
-                    let _ = write!(out, ",\"adjust-to-utc\":{adjust_to_utc}");
-                }
-                out.push('}');
-            }
+            } => write_long(annotation, *adjust_to_utc, out),
             Node::Float(annotation) => write_primitive("float", annotation, out),
             Node::Double(annotation) => write_primitive("double", annotation, out),
             Node::Bytes(annotation) => {
                 out.push_str("{\"type\":\"bytes\"");
-                write_logical_type(annotation, out);
-                write_number_member("precision", annotation.precision, out);
-                write_number_member("scale", annotation.scale, out);
+                write_decimal_annotation(annotation, out);
                 out.push('}');
             }
             Node::String(annotation) => write_primitive("string", annotation, out),
@@ -197,19 +188,11 @@ impl Schema {
                 fields,
             } => {
                 write_named_start("record", name, namespace.as_deref(), parent_namespace, out);
-                out.push_str("\"fields\":[");
-                for (i, field) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str("{\"name\":");
-                    write_string(&field.name, out);
-                    out.push_str(",\"type\":");
-                    self.write_json(field.schema, namespace.as_deref(), out);
-                    write_number_member("field-id", field.field_id, out);
-                    out.push('}');
-                }
-                out.push_str("]}");
+                out.push_str("\"fields\":");
+                write_list(fields, out, |field, out| {
+                    self.write_field(field, namespace.as_deref(), out)
+                });
+                out.push('}');
             }
             Node::Enum {
                 name,
@@ -217,14 +200,9 @@ impl Schema {
                 symbols,
             } => {
                 write_named_start("enum", name, namespace.as_deref(), parent_namespace, out);
-                out.push_str("\"symbols\":[");
-                for (i, symbol) in symbols.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_string(symbol, out);
-                }
-                out.push_str("]}");
+                out.push_str("\"symbols\":");
+                write_list(symbols, out, |symbol, out| write_string(symbol, out));
+                out.push('}');
             }
             Node::Fixed {
                 name,
@@ -234,62 +212,99 @@ impl Schema {
             } => {
                 write_named_start("fixed", name, namespace.as_deref(), parent_namespace, out);
                 let _ = write!(out, "\"size\":{size}");
-                write_logical_type(annotation, out);
-                write_number_member("precision", annotation.precision, out);
-                write_number_member("scale", annotation.scale, out);
+                write_decimal_annotation(annotation, out);
                 out.push('}');
             }
             Node::Array {
                 items,
                 element_id,
                 logical_type,
-            } => {
-                out.push_str("{\"type\":\"array\"");
-                write_number_member("element-id", *element_id, out);
-                if let Some(logical_type) = logical_type {
-                    // The space after the colon is what avro-c writes.
-                    out.push_str(",\"logicalType\": ");
-                    write_string(logical_type, out);
-                }
-                out.push_str(",\"items\":");
-                self.write_json(*items, parent_namespace, out);
-                out.push('}');
-            }
+            } => self.write_array(
+                *items,
+                *element_id,
+                logical_type.as_deref(),
+                parent_namespace,
+                out,
+            ),
             Node::Map {
                 values,
                 key_id,
                 value_id,
-            } => {
-                out.push_str("{\"type\":\"map\"");
-                write_number_member("key-id", *key_id, out);
-                write_number_member("value-id", *value_id, out);
-                out.push_str(",\"values\":");
-                self.write_json(*values, parent_namespace, out);
-                out.push('}');
-            }
-            Node::Union { branches } => {
-                out.push('[');
-                for (i, branch) in branches.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    self.write_json(*branch, parent_namespace, out);
-                }
-                out.push(']');
-            }
-            Node::Link { target } => {
-                let (name, namespace) = self.nodes[*target]
-                    .name_and_namespace()
-                    .unwrap_or(("", None));
-                match namespace {
-                    Some(namespace) if Some(namespace) != parent_namespace => {
-                        write_string(&format!("{namespace}.{name}"), out)
-                    }
-                    _ => write_string(name, out),
-                }
-            }
+            } => self.write_map(*values, *key_id, *value_id, parent_namespace, out),
+            Node::Union { branches } => write_list(branches, out, |branch, out| {
+                self.write_json(*branch, parent_namespace, out)
+            }),
+            Node::Link { target } => self.write_link(*target, parent_namespace, out),
         }
     }
+
+    fn write_field(&self, field: &Field, namespace: Option<&str>, out: &mut String) {
+        out.push_str("{\"name\":");
+        write_string(&field.name, out);
+        out.push_str(",\"type\":");
+        self.write_json(field.schema, namespace, out);
+        write_number_member("field-id", field.field_id, out);
+        out.push('}');
+    }
+
+    fn write_array(
+        &self,
+        items: NodeId,
+        element_id: Option<i32>,
+        logical_type: Option<&str>,
+        parent_namespace: Option<&str>,
+        out: &mut String,
+    ) {
+        out.push_str("{\"type\":\"array\"");
+        write_number_member("element-id", element_id, out);
+        if let Some(logical_type) = logical_type {
+            // The space after the colon is what avro-c writes.
+            out.push_str(",\"logicalType\": ");
+            write_string(logical_type, out);
+        }
+        out.push_str(",\"items\":");
+        self.write_json(items, parent_namespace, out);
+        out.push('}');
+    }
+
+    fn write_map(
+        &self,
+        values: NodeId,
+        key_id: Option<i32>,
+        value_id: Option<i32>,
+        parent_namespace: Option<&str>,
+        out: &mut String,
+    ) {
+        out.push_str("{\"type\":\"map\"");
+        write_number_member("key-id", key_id, out);
+        write_number_member("value-id", value_id, out);
+        out.push_str(",\"values\":");
+        self.write_json(values, parent_namespace, out);
+        out.push('}');
+    }
+
+    fn write_link(&self, target: NodeId, parent_namespace: Option<&str>, out: &mut String) {
+        let (name, namespace) = self.nodes[target]
+            .name_and_namespace()
+            .unwrap_or(("", None));
+        match namespace {
+            Some(namespace) if Some(namespace) != parent_namespace => {
+                write_string(&format!("{namespace}.{name}"), out)
+            }
+            _ => write_string(name, out),
+        }
+    }
+}
+
+fn write_list<T>(items: &[T], out: &mut String, mut write_item: impl FnMut(&T, &mut String)) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_item(item, out);
+    }
+    out.push(']');
 }
 
 fn write_string(value: &str, out: &mut String) {
@@ -316,11 +331,26 @@ fn write_primitive(type_name: &str, annotation: &Annotation, out: &mut String) {
     out.push('}');
 }
 
+fn write_long(annotation: &Annotation, adjust_to_utc: Option<bool>, out: &mut String) {
+    out.push_str("{\"type\":\"long\"");
+    write_logical_type(annotation, out);
+    if let Some(adjust_to_utc) = adjust_to_utc {
+        let _ = write!(out, ",\"adjust-to-utc\":{adjust_to_utc}");
+    }
+    out.push('}');
+}
+
 fn write_logical_type(annotation: &Annotation, out: &mut String) {
     if let Some(logical_type) = &annotation.logical_type {
         out.push_str(",\"logicalType\":");
         write_string(logical_type, out);
     }
+}
+
+fn write_decimal_annotation(annotation: &Annotation, out: &mut String) {
+    write_logical_type(annotation, out);
+    write_number_member("precision", annotation.precision, out);
+    write_number_member("scale", annotation.scale, out);
 }
 
 fn write_number_member<T: std::fmt::Display>(key: &str, value: Option<T>, out: &mut String) {
@@ -368,20 +398,7 @@ impl Parser {
         let Some(Value::String(type_name)) = type_value else {
             return Err(AvroError::new("\"type\" field must be a string"));
         };
-        let logical_type = string_member(json, "logicalType");
-        let (precision, scale) = if logical_type.is_some() {
-            (
-                integer_member(json, "precision"),
-                integer_member(json, "scale"),
-            )
-        } else {
-            (None, None)
-        };
-        let annotation = Annotation {
-            logical_type,
-            precision,
-            scale,
-        };
+        let annotation = annotation(json);
         let node = match type_name.as_str() {
             "string" => Node::String(annotation),
             "bytes" => Node::Bytes(annotation),
@@ -403,26 +420,8 @@ impl Parser {
             "record" => return self.parse_record(json, namespace),
             "error" if !self.strict => return self.parse_record(json, namespace),
             "enum" => return self.parse_enum(json, namespace),
-            "array" => {
-                let items = member(json, "items")
-                    .ok_or_else(|| AvroError::new("Array type must have \"items\""))?;
-                let items = self.parse(items, namespace)?;
-                Node::Array {
-                    items,
-                    element_id: id_member(json, "element-id"),
-                    logical_type: annotation.logical_type,
-                }
-            }
-            "map" => {
-                let values = member(json, "values")
-                    .ok_or_else(|| AvroError::new("Map type must have \"values\""))?;
-                let values = self.parse(values, namespace)?;
-                Node::Map {
-                    values,
-                    key_id: id_member(json, "key-id"),
-                    value_id: id_member(json, "value-id"),
-                }
-            }
+            "array" => self.parse_array(json, namespace, annotation.logical_type)?,
+            "map" => self.parse_map(json, namespace)?,
             "fixed" => return self.parse_fixed(json, namespace),
             other => match self.named.get(&qualify_name(other, namespace)) {
                 Some(&target) => Node::Link { target },
@@ -430,6 +429,33 @@ impl Parser {
             },
         };
         Ok(self.push(node))
+    }
+
+    fn parse_array(
+        &mut self,
+        json: &Value,
+        namespace: Option<&str>,
+        logical_type: Option<String>,
+    ) -> Result<Node> {
+        let items = member(json, "items")
+            .ok_or_else(|| AvroError::new("Array type must have \"items\""))?;
+        let items = self.parse(items, namespace)?;
+        Ok(Node::Array {
+            items,
+            element_id: id_member(json, "element-id"),
+            logical_type,
+        })
+    }
+
+    fn parse_map(&mut self, json: &Value, namespace: Option<&str>) -> Result<Node> {
+        let values = member(json, "values")
+            .ok_or_else(|| AvroError::new("Map type must have \"values\""))?;
+        let values = self.parse(values, namespace)?;
+        Ok(Node::Map {
+            values,
+            key_id: id_member(json, "key-id"),
+            value_id: id_member(json, "value-id"),
+        })
     }
 
     fn parse_union(&mut self, branches: &[Value], namespace: Option<&str>) -> Result<NodeId> {
@@ -596,6 +622,23 @@ fn id_member(json: &Value, key: &str) -> Option<i32> {
 
 fn integer_member(json: &Value, key: &str) -> Option<i64> {
     member(json, key).and_then(Value::as_i64)
+}
+
+fn annotation(json: &Value) -> Annotation {
+    let logical_type = string_member(json, "logicalType");
+    let (precision, scale) = if logical_type.is_some() {
+        (
+            integer_member(json, "precision"),
+            integer_member(json, "scale"),
+        )
+    } else {
+        (None, None)
+    };
+    Annotation {
+        logical_type,
+        precision,
+        scale,
+    }
 }
 
 fn qualify_name(name: &str, namespace: Option<&str>) -> String {

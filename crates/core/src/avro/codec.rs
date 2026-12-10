@@ -240,6 +240,15 @@ fn decode_zstandard(mut data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<
     let zstd_error = |e: &dyn std::fmt::Display| {
         AvroError::new(format!("Error uncompressing block with zstandard: {e}"))
     };
+    let collect = |decoder: &mut FrameDecoder, out: &mut Vec<u8>| -> Result<()> {
+        decoder
+            .collect_to_writer(&mut *out)
+            .map_err(|e| zstd_error(&e))?;
+        if out.len() > limit {
+            return Err(too_large(limit));
+        }
+        Ok(())
+    };
     let mut decoder = FrameDecoder::new();
     while !data.is_empty() {
         match decoder.reset(&mut data) {
@@ -259,22 +268,12 @@ fn decode_zstandard(mut data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<
             let finished = decoder
                 .decode_blocks(&mut data, BlockDecodingStrategy::UptoBytes(1 << 20))
                 .map_err(|e| zstd_error(&e))?;
-            decoder
-                .collect_to_writer(&mut *out)
-                .map_err(|e| zstd_error(&e))?;
-            if out.len() > limit {
-                return Err(too_large(limit));
-            }
+            collect(&mut decoder, out)?;
             if finished {
                 break;
             }
         }
-        decoder
-            .collect_to_writer(&mut *out)
-            .map_err(|e| zstd_error(&e))?;
-        if out.len() > limit {
-            return Err(too_large(limit));
-        }
+        collect(&mut decoder, out)?;
         if let Some(expected) = decoder.get_checksum_from_data()
             && decoder.get_calculated_checksum() != Some(expected)
         {

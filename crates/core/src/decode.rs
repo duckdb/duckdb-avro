@@ -210,6 +210,50 @@ fn read_big_endian(bytes: &[u8]) -> i128 {
         .fold(init, |value, byte| (value << 8) | u128::from(*byte)) as i128
 }
 
+fn read_uuid(decoder: &mut Decoder<'_>, kind: AvroKind) -> Result<UuidValueRaw> {
+    let bytes = if kind == AvroKind::String {
+        let text = decoder
+            .read_bytes()
+            .prefixed("Cannot read string value: ")?;
+        parse_uuid(text).ok_or_else(|| {
+            invalid_input(format!(
+                "Avro uuid string '{}' is not a UUID",
+                String::from_utf8_lossy(text)
+            ))
+        })?
+    } else {
+        decoder
+            .read_fixed(16)
+            .prefixed("Cannot read fixed value: ")?
+            .try_into()
+            .map_err(|_| internal("UUID is not 16 bytes"))?
+    };
+    Ok(UuidValueRaw::from_bytes(bytes))
+}
+
+fn read_binary<'d>(
+    decoder: &mut Decoder<'d>,
+    kind: AvroKind,
+    fixed_size: usize,
+) -> AvroResult<&'d [u8]> {
+    match kind {
+        AvroKind::Fixed => decoder
+            .read_fixed(fixed_size)
+            .prefixed("Cannot read fixed value: "),
+        AvroKind::String => decoder.read_bytes().prefixed("Cannot read string value: "),
+        _ => decoder.read_bytes().prefixed("Cannot read bytes value: "),
+    }
+}
+
+fn read_enum_index(decoder: &mut Decoder<'_>, size: usize) -> Result<u32> {
+    let value = decoder.read_long().prefixed("Cannot read enum value: ")? as i32;
+    let value = usize::try_from(value)
+        .ok()
+        .filter(|value| *value < size)
+        .ok_or_else(|| invalid_input("Enum value out of range"))?;
+    Ok(value as u32)
+}
+
 fn invalid_string() -> duckdb_neo::Error {
     invalid_input("Avro file contains invalid unicode string")
 }
@@ -265,6 +309,117 @@ enum Data {
         branch_count: usize,
         child: Box<Column>,
     },
+}
+
+impl Data {
+    fn new(avro_type: &AvroType) -> Result<Data> {
+        Ok(match avro_type.type_id {
+            LogicalTypeID::SqlNull => Data::Null {
+                union_branches: None,
+            },
+            LogicalTypeID::Boolean => Data::Boolean(Vec::new()),
+            LogicalTypeID::Date | LogicalTypeID::Integer => Data::Int(Vec::new()),
+            LogicalTypeID::Time
+            | LogicalTypeID::Timestamp
+            | LogicalTypeID::TimestampTz
+            | LogicalTypeID::TimestampNs
+            | LogicalTypeID::TimestampTzNs
+            | LogicalTypeID::BigInt => Data::Long {
+                conversion: avro_type.conversion,
+                values: Vec::new(),
+            },
+            LogicalTypeID::Float => Data::Float(Vec::new()),
+            LogicalTypeID::Double => Data::Double(Vec::new()),
+            LogicalTypeID::Uuid => Data::Uuid(Vec::new()),
+            LogicalTypeID::Interval => Data::Interval(Vec::new()),
+            LogicalTypeID::Decimal => Data::Decimal {
+                storage: DecimalStorage::for_width(u32::from(avro_type.decimal_width))
+                    .ok_or_else(|| not_implemented("Unsupported decimal physical type"))?,
+                values: Vec::new(),
+            },
+            LogicalTypeID::Blob => {
+                if !matches!(avro_type.kind, AvroKind::Fixed | AvroKind::Bytes) {
+                    return Err(not_implemented("Unknown Avro blob type"));
+                }
+                Data::bytes(false)
+            }
+            LogicalTypeID::Varchar => Data::bytes(true),
+            LogicalTypeID::Enum => {
+                let size = avro_type.enum_symbols.len();
+                Data::Enum {
+                    size,
+                    storage: EnumIndexWidth::for_symbol_count(size),
+                    values: Vec::new(),
+                }
+            }
+            LogicalTypeID::Struct => Data::Struct(
+                avro_type
+                    .children
+                    .iter()
+                    .map(|(_, child)| Column::new(child))
+                    .collect::<Result<_>>()?,
+            ),
+            LogicalTypeID::Map | LogicalTypeID::List if avro_type.kind == AvroKind::Array => {
+                Data::List {
+                    map: avro_type.type_id == LogicalTypeID::Map,
+                    entries: Vec::new(),
+                    child: Box::new(Column::new(&avro_type.children[0].1)?),
+                    item_size: avro_type.children[0].1.min_size,
+                }
+            }
+            LogicalTypeID::Map => Data::Map {
+                entries: Vec::new(),
+                columns: MapColumns {
+                    keys: Box::new(Column::new(&avro_type.children[0].1)?),
+                    values: Box::new(Column::new(&avro_type.children[1].1)?),
+                    entry_size: 1 + avro_type.children[1].1.min_size,
+                },
+            },
+            LogicalTypeID::Union => Data::union(avro_type)?,
+            other => {
+                return Err(not_implemented(format!(
+                    "Reading Avro values as {other:?} is not supported"
+                )));
+            }
+        })
+    }
+
+    fn bytes(varchar: bool) -> Data {
+        Data::Bytes {
+            varchar,
+            data: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    fn union(avro_type: &AvroType) -> Result<Data> {
+        Ok(match avro_type.non_null_member_count() {
+            0 => Data::Null {
+                union_branches: Some(avro_type.children.len()),
+            },
+            1 => {
+                let branch = avro_type.single_member_branch().expect("one member");
+                Data::Collapsed {
+                    branch,
+                    branch_count: avro_type.children.len(),
+                    child: Box::new(Column::new(&avro_type.children[branch].1)?),
+                }
+            }
+            _ => {
+                let mut children = Vec::new();
+                for (branch, member) in avro_type.union_members.iter().enumerate() {
+                    if member.is_some() {
+                        children.push(Column::new(&avro_type.children[branch].1)?);
+                    }
+                }
+                Data::Union {
+                    members: avro_type.union_members.clone(),
+                    tags: Vec::new(),
+                    children,
+                }
+            }
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -333,108 +488,7 @@ pub struct Column {
 impl Column {
     /// Creates the column an Avro type is decoded into.
     pub fn new(avro_type: &AvroType) -> Result<Column> {
-        let data = match avro_type.type_id {
-            LogicalTypeID::SqlNull => Data::Null {
-                union_branches: None,
-            },
-            LogicalTypeID::Boolean => Data::Boolean(Vec::new()),
-            LogicalTypeID::Date | LogicalTypeID::Integer => Data::Int(Vec::new()),
-            LogicalTypeID::Time
-            | LogicalTypeID::Timestamp
-            | LogicalTypeID::TimestampTz
-            | LogicalTypeID::TimestampNs
-            | LogicalTypeID::TimestampTzNs
-            | LogicalTypeID::BigInt => Data::Long {
-                conversion: avro_type.conversion,
-                values: Vec::new(),
-            },
-            LogicalTypeID::Float => Data::Float(Vec::new()),
-            LogicalTypeID::Double => Data::Double(Vec::new()),
-            LogicalTypeID::Uuid => Data::Uuid(Vec::new()),
-            LogicalTypeID::Interval => Data::Interval(Vec::new()),
-            LogicalTypeID::Decimal => Data::Decimal {
-                storage: DecimalStorage::for_width(u32::from(avro_type.decimal_width))
-                    .ok_or_else(|| not_implemented("Unsupported decimal physical type"))?,
-                values: Vec::new(),
-            },
-            LogicalTypeID::Blob => {
-                if !matches!(avro_type.kind, AvroKind::Fixed | AvroKind::Bytes) {
-                    return Err(not_implemented("Unknown Avro blob type"));
-                }
-                Data::Bytes {
-                    varchar: false,
-                    data: Vec::new(),
-                    ranges: Vec::new(),
-                }
-            }
-            LogicalTypeID::Varchar => Data::Bytes {
-                varchar: true,
-                data: Vec::new(),
-                ranges: Vec::new(),
-            },
-            LogicalTypeID::Enum => {
-                let size = avro_type.enum_symbols.len();
-                Data::Enum {
-                    size,
-                    storage: EnumIndexWidth::for_symbol_count(size),
-                    values: Vec::new(),
-                }
-            }
-            LogicalTypeID::Struct => Data::Struct(
-                avro_type
-                    .children
-                    .iter()
-                    .map(|(_, child)| Column::new(child))
-                    .collect::<Result<_>>()?,
-            ),
-            LogicalTypeID::Map | LogicalTypeID::List if avro_type.kind == AvroKind::Array => {
-                Data::List {
-                    map: avro_type.type_id == LogicalTypeID::Map,
-                    entries: Vec::new(),
-                    child: Box::new(Column::new(&avro_type.children[0].1)?),
-                    item_size: avro_type.children[0].1.min_size,
-                }
-            }
-            LogicalTypeID::Map => Data::Map {
-                entries: Vec::new(),
-                columns: MapColumns {
-                    keys: Box::new(Column::new(&avro_type.children[0].1)?),
-                    values: Box::new(Column::new(&avro_type.children[1].1)?),
-                    entry_size: 1 + avro_type.children[1].1.min_size,
-                },
-            },
-            LogicalTypeID::Union => match avro_type.non_null_member_count() {
-                0 => Data::Null {
-                    union_branches: Some(avro_type.children.len()),
-                },
-                1 => {
-                    let branch = avro_type.single_member_branch().expect("one member");
-                    Data::Collapsed {
-                        branch,
-                        branch_count: avro_type.children.len(),
-                        child: Box::new(Column::new(&avro_type.children[branch].1)?),
-                    }
-                }
-                _ => {
-                    let mut children = Vec::new();
-                    for (branch, member) in avro_type.union_members.iter().enumerate() {
-                        if member.is_some() {
-                            children.push(Column::new(&avro_type.children[branch].1)?);
-                        }
-                    }
-                    Data::Union {
-                        members: avro_type.union_members.clone(),
-                        tags: Vec::new(),
-                        children,
-                    }
-                }
-            },
-            other => {
-                return Err(not_implemented(format!(
-                    "Reading Avro values as {other:?} is not supported"
-                )));
-            }
-        };
+        let data = Data::new(avro_type)?;
         let type_id = match data {
             Data::Null { .. } => LogicalTypeID::SqlNull,
             _ => avro_type.type_id,
@@ -601,26 +655,7 @@ impl Column {
                     .read_double()
                     .prefixed("Cannot read double value: ")?,
             ),
-            Data::Uuid(values) => {
-                let bytes = if kind == AvroKind::String {
-                    let text = decoder
-                        .read_bytes()
-                        .prefixed("Cannot read string value: ")?;
-                    parse_uuid(text).ok_or_else(|| {
-                        invalid_input(format!(
-                            "Avro uuid string '{}' is not a UUID",
-                            String::from_utf8_lossy(text)
-                        ))
-                    })?
-                } else {
-                    decoder
-                        .read_fixed(16)
-                        .prefixed("Cannot read fixed value: ")?
-                        .try_into()
-                        .map_err(|_| internal("UUID is not 16 bytes"))?
-                };
-                values.push(UuidValueRaw::from_bytes(bytes));
-            }
+            Data::Uuid(values) => values.push(read_uuid(decoder, kind)?),
             Data::Interval(values) => {
                 let bytes = decoder
                     .read_fixed(12)
@@ -628,43 +663,21 @@ impl Column {
                 values.push(duration_to_interval(bytes)?);
             }
             Data::Decimal { values, .. } => {
-                let bytes = if kind == AvroKind::Fixed {
-                    decoder
-                        .read_fixed(fixed_size)
-                        .prefixed("Cannot read fixed value: ")?
-                } else {
-                    decoder.read_bytes().prefixed("Cannot read bytes value: ")?
-                };
-                values.push(read_big_endian(bytes));
+                values.push(read_big_endian(read_binary(decoder, kind, fixed_size)?))
             }
             Data::Bytes {
                 varchar,
                 data,
                 ranges,
             } => {
-                let bytes = match kind {
-                    AvroKind::Fixed => decoder
-                        .read_fixed(fixed_size)
-                        .prefixed("Cannot read fixed value: ")?,
-                    AvroKind::String => decoder
-                        .read_bytes()
-                        .prefixed("Cannot read string value: ")?,
-                    _ => decoder.read_bytes().prefixed("Cannot read bytes value: ")?,
-                };
+                let bytes = read_binary(decoder, kind, fixed_size)?;
                 if *varchar && std::str::from_utf8(bytes).is_err() {
                     return Err(invalid_string());
                 }
                 ranges.push((data.len(), bytes.len()));
                 data.extend_from_slice(bytes);
             }
-            Data::Enum { size, values, .. } => {
-                let value = decoder.read_long().prefixed("Cannot read enum value: ")? as i32;
-                let value = usize::try_from(value)
-                    .ok()
-                    .filter(|value| value < size)
-                    .ok_or_else(|| invalid_input("Enum value out of range"))?;
-                values.push(value as u32);
-            }
+            Data::Enum { size, values, .. } => values.push(read_enum_index(decoder, *size)?),
             Data::Struct(fields) => {
                 for field in fields {
                     field.read(decoder)?;
@@ -675,17 +688,7 @@ impl Column {
                 entries,
                 child,
                 item_size,
-            } => {
-                let offset = child.len();
-                read_blocks(decoder, &ARRAY_BLOCK, *item_size, |decoder| {
-                    if *map {
-                        child.read_map_item(decoder)
-                    } else {
-                        child.read(decoder)
-                    }
-                })?;
-                entries.push(ListIndex::new(offset as u64, (child.len() - offset) as u64));
-            }
+            } => entries.push(child.read_items(decoder, *map, *item_size)?),
             Data::Map { entries, columns } => entries.push(columns.read(decoder)?),
             Data::Union {
                 members,
@@ -724,6 +727,23 @@ impl Column {
         }
         self.len += 1;
         Ok(())
+    }
+
+    fn read_items(
+        &mut self,
+        decoder: &mut Decoder<'_>,
+        map: bool,
+        item_size: usize,
+    ) -> Result<ListIndex> {
+        let offset = self.len();
+        read_blocks(decoder, &ARRAY_BLOCK, item_size, |decoder| {
+            if map {
+                self.read_map_item(decoder)
+            } else {
+                self.read(decoder)
+            }
+        })?;
+        Ok(ListIndex::new(offset as u64, (self.len() - offset) as u64))
     }
 
     fn read_map_item(&mut self, decoder: &mut Decoder<'_>) -> Result<()> {
@@ -975,6 +995,54 @@ fn write_indices<T: EnumStorage>(
     write_validity(writer, validity)
 }
 
+fn write_decimals(
+    writer: &mut VectorWriter<'_, Unknown>,
+    storage: DecimalStorage,
+    values: &[i128],
+    validity: Validity<'_>,
+) -> Result<()> {
+    match storage {
+        DecimalStorage::Short => write_values(writer, &convert(values, |v| v as i16), validity),
+        DecimalStorage::Word => write_values(writer, &convert(values, |v| v as i32), validity),
+        DecimalStorage::Long => write_values(writer, &convert(values, |v| v as i64), validity),
+        DecimalStorage::Huge => write_values(writer, &convert(values, HugeDecimal), validity),
+    }
+}
+
+fn write_texts(
+    writer: &mut VectorWriter<'_, UncheckedString>,
+    data: &[u8],
+    ranges: &[(usize, usize)],
+    validity: Validity<'_>,
+) -> Result<()> {
+    check_len(writer.len(), ranges.len())?;
+    for (row, (start, len)) in ranges.iter().enumerate() {
+        let text = (!validity.nulls.contains(row)).then(|| &data[*start..start + len]);
+        // SAFETY: only valid UTF-8 is decoded into a VARCHAR column.
+        writer.set_option(
+            row,
+            text.map(|text| unsafe { std::str::from_utf8_unchecked(text) }),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_blobs(
+    writer: &mut VectorWriter<'_, BlobValue>,
+    data: &[u8],
+    ranges: &[(usize, usize)],
+    validity: Validity<'_>,
+) -> Result<()> {
+    check_len(writer.len(), ranges.len())?;
+    for (row, (start, len)) in ranges.iter().enumerate() {
+        writer.set_option(
+            row,
+            (!validity.nulls.contains(row)).then(|| &data[*start..start + len]),
+        )?;
+    }
+    Ok(())
+}
+
 fn convert<T: Copy, U>(values: &[T], f: impl Fn(T) -> U) -> Vec<U> {
     values.iter().map(|value| f(*value)).collect()
 }
@@ -1010,21 +1078,7 @@ macro_rules! fill_vector {
                 Data::Uuid(values) => write_values(&mut vector.writer()?, values, validity)?,
                 Data::Interval(values) => write_values(&mut vector.writer()?, values, validity)?,
                 Data::Decimal { storage, values } => {
-                    let mut writer = vector.writer()?;
-                    match storage {
-                        DecimalStorage::Short => {
-                            write_values(&mut writer, &convert(values, |v| v as i16), validity)?
-                        }
-                        DecimalStorage::Word => {
-                            write_values(&mut writer, &convert(values, |v| v as i32), validity)?
-                        }
-                        DecimalStorage::Long => {
-                            write_values(&mut writer, &convert(values, |v| v as i64), validity)?
-                        }
-                        DecimalStorage::Huge => {
-                            write_values(&mut writer, &convert(values, HugeDecimal), validity)?
-                        }
-                    }
+                    write_decimals(&mut vector.writer()?, *storage, values, validity)?
                 }
                 Data::Enum {
                     storage, values, ..
@@ -1052,35 +1106,22 @@ macro_rules! fill_vector {
                     varchar: true,
                     data,
                     ranges,
-                } => {
-                    let mut vector = vector.cast::<UncheckedString>()?;
-                    let mut writer = vector.writer()?;
-                    check_len(writer.len(), ranges.len())?;
-                    for (row, (start, len)) in ranges.iter().enumerate() {
-                        let text =
-                            (!validity.nulls.contains(row)).then(|| &data[*start..start + len]);
-                        // SAFETY: only valid UTF-8 is decoded into a VARCHAR column.
-                        writer.set_option(
-                            row,
-                            text.map(|text| unsafe { std::str::from_utf8_unchecked(text) }),
-                        )?;
-                    }
-                }
+                } => write_texts(
+                    &mut vector.cast::<UncheckedString>()?.writer()?,
+                    data,
+                    ranges,
+                    validity,
+                )?,
                 Data::Bytes {
                     varchar: false,
                     data,
                     ranges,
-                } => {
-                    let mut vector = vector.cast::<BlobValue>()?;
-                    let mut writer = vector.writer()?;
-                    check_len(writer.len(), ranges.len())?;
-                    for (row, (start, len)) in ranges.iter().enumerate() {
-                        writer.set_option(
-                            row,
-                            (!validity.nulls.contains(row)).then(|| &data[*start..start + len]),
-                        )?;
-                    }
-                }
+                } => write_blobs(
+                    &mut vector.cast::<BlobValue>()?.writer()?,
+                    data,
+                    ranges,
+                    validity,
+                )?,
                 Data::Struct(fields) => {
                     write_validity(&mut vector.writer()?, validity)?;
                     if let Some(mut children) = vector.children_mut() {

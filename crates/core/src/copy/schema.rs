@@ -290,89 +290,79 @@ impl<'a> SchemaGenerator<'a> {
     ) -> Result<Json> {
         let avro_type = avro_type_name(logical_type)?;
         let id = logical_type.id()?;
-        let mut object = Map::new();
-        object.insert("type".to_owned(), Json::from(avro_type));
-        match id {
+        let mut object = match id {
             LogicalTypeID::Struct => {
                 return self.record(&logical_type.struct_children()?, field_id, preset_name);
             }
             LogicalTypeID::Union => return self.union(logical_type, field_id),
-            LogicalTypeID::Enum => {
-                let symbols = logical_type.enum_symbols()?;
-                for symbol in &symbols {
-                    verify_enum_symbol(symbol)?;
-                }
-                object.insert("symbols".to_owned(), Json::from(symbols));
-            }
-            LogicalTypeID::List => {
-                let child_type = logical_type.type_param(0)?;
-                let element_field_id = child_field_id(field_id, "list");
-                let element_name = match element_field_id {
-                    Some(element) if child_type.id()? == LogicalTypeID::Struct => {
-                        Some(format!("r{}", element.field_id()?))
-                    }
-                    _ => None,
-                };
-                let mut items =
-                    self.json_type(&child_type, element_field_id, element_name.as_deref())?;
-                if element_field_id.is_none_or(|element| element.nullable) {
-                    items = make_nullable(items);
-                }
-                object.insert("items".to_owned(), items);
-                if let Some(element) = element_field_id {
-                    object.insert("element-id".to_owned(), Json::from(element.field_id()?));
-                }
-            }
-            LogicalTypeID::Map => {
-                object.insert("logicalType".to_owned(), Json::from("map"));
-                let entries = [
-                    ("key".to_owned(), logical_type.type_param(0)?),
-                    ("value".to_owned(), logical_type.type_param(1)?),
-                ];
-                let entries_name = match (
-                    child_field_id(field_id, "key"),
-                    child_field_id(field_id, "value"),
-                ) {
-                    (Some(key), Some(value)) => {
-                        Some(format!("k{}_v{}", key.field_id()?, value.field_id()?))
-                    }
-                    _ => None,
-                };
-                let items = self.record(&entries, field_id, entries_name.as_deref())?;
-                object.insert("items".to_owned(), items);
-            }
-            LogicalTypeID::Decimal => {
-                let signature = DecimalSignature::from_logical_type(logical_type)?;
-                object.insert("logicalType".to_owned(), Json::from("decimal"));
-                object.insert("scale".to_owned(), Json::from(signature.scale));
-                object.insert("precision".to_owned(), Json::from(signature.width));
-                object.insert(
-                    "size".to_owned(),
-                    Json::from(decimal_fixed_size(signature.width)?),
-                );
-            }
-            LogicalTypeID::Uuid => {
-                object.insert("logicalType".to_owned(), Json::from("uuid"));
-                object.insert("size".to_owned(), Json::from(16));
-            }
+            LogicalTypeID::Enum => enum_members(logical_type)?,
+            LogicalTypeID::List => self.list_members(logical_type, field_id)?,
+            LogicalTypeID::Map => self.map_members(logical_type, field_id)?,
+            LogicalTypeID::Decimal => decimal_members(logical_type)?,
+            LogicalTypeID::Uuid => members([
+                ("logicalType", Json::from("uuid")),
+                ("size", Json::from(16)),
+            ]),
             _ => match temporal_logical_type(id) {
-                Some(temporal) => {
-                    object.insert("logicalType".to_owned(), Json::from(temporal));
-                    if matches!(
-                        id,
-                        LogicalTypeID::TimestampTz | LogicalTypeID::TimestampTzNs
-                    ) {
-                        object.insert("adjust-to-utc".to_owned(), Json::from(true));
-                    }
-                }
+                Some(temporal) => temporal_members(id, temporal),
                 None => return Ok(Json::from(avro_type)),
             },
-        }
+        };
+        object.insert("type".to_owned(), Json::from(avro_type));
         if is_named(id) {
             let name = self.type_name(avro_type, preset_name)?;
             object.insert("name".to_owned(), Json::from(name));
         }
         Ok(Json::Object(object))
+    }
+
+    fn list_members(
+        &mut self,
+        logical_type: &LogicalType,
+        field_id: Option<&FieldId>,
+    ) -> Result<Map<String, Json>> {
+        let child_type = logical_type.type_param(0)?;
+        let element_field_id = child_field_id(field_id, "list");
+        let element_name = match element_field_id {
+            Some(element) if child_type.id()? == LogicalTypeID::Struct => {
+                Some(format!("r{}", element.field_id()?))
+            }
+            _ => None,
+        };
+        let mut items = self.json_type(&child_type, element_field_id, element_name.as_deref())?;
+        if element_field_id.is_none_or(|element| element.nullable) {
+            items = make_nullable(items);
+        }
+        let mut object = members([("items", items)]);
+        if let Some(element) = element_field_id {
+            object.insert("element-id".to_owned(), Json::from(element.field_id()?));
+        }
+        Ok(object)
+    }
+
+    fn map_members(
+        &mut self,
+        logical_type: &LogicalType,
+        field_id: Option<&FieldId>,
+    ) -> Result<Map<String, Json>> {
+        let entries = [
+            ("key".to_owned(), logical_type.type_param(0)?),
+            ("value".to_owned(), logical_type.type_param(1)?),
+        ];
+        let entries_name = match (
+            child_field_id(field_id, "key"),
+            child_field_id(field_id, "value"),
+        ) {
+            (Some(key), Some(value)) => {
+                Some(format!("k{}_v{}", key.field_id()?, value.field_id()?))
+            }
+            _ => None,
+        };
+        let items = self.record(&entries, field_id, entries_name.as_deref())?;
+        Ok(members([
+            ("logicalType", Json::from("map")),
+            ("items", items),
+        ]))
     }
 
     fn struct_field(
@@ -399,4 +389,40 @@ impl<'a> SchemaGenerator<'a> {
         field.insert("name".to_owned(), Json::from(output_name));
         Ok(Json::Object(field))
     }
+}
+
+fn members<const N: usize>(members: [(&str, Json); N]) -> Map<String, Json> {
+    members
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
+fn enum_members(logical_type: &LogicalType) -> Result<Map<String, Json>> {
+    let symbols = logical_type.enum_symbols()?;
+    for symbol in &symbols {
+        verify_enum_symbol(symbol)?;
+    }
+    Ok(members([("symbols", Json::from(symbols))]))
+}
+
+fn decimal_members(logical_type: &LogicalType) -> Result<Map<String, Json>> {
+    let signature = DecimalSignature::from_logical_type(logical_type)?;
+    Ok(members([
+        ("logicalType", Json::from("decimal")),
+        ("scale", Json::from(signature.scale)),
+        ("precision", Json::from(signature.width)),
+        ("size", Json::from(decimal_fixed_size(signature.width)?)),
+    ]))
+}
+
+fn temporal_members(id: LogicalTypeID, temporal: &str) -> Map<String, Json> {
+    let mut object = members([("logicalType", Json::from(temporal))]);
+    if matches!(
+        id,
+        LogicalTypeID::TimestampTz | LogicalTypeID::TimestampTzNs
+    ) {
+        object.insert("adjust-to-utc".to_owned(), Json::from(true));
+    }
+    object
 }

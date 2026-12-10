@@ -15,7 +15,7 @@ use duckdb_neo::{
         CopyFunctionBuilder, CopyToBindInfo, CopyToFunctionCallbacks, CopyToStatistics,
         CopyToStatisticsCallbacks,
     },
-    logical_type::LogicalTypeID,
+    logical_type::{LogicalType, LogicalTypeID},
     value::Value,
 };
 
@@ -114,6 +114,32 @@ impl CopyOptions {
         Ok(metadata)
     }
 
+    fn parse_root_name(&mut self) -> Result<Option<String>> {
+        let Some(value) = self.find_with_value("ROOT_NAME")? else {
+            return Ok(None);
+        };
+        let root_name = varchar_option(value)?.ok_or_else(|| {
+            invalid_input(
+                "'ROOT_NAME' is expected to be provided as VARCHAR, this is used for the name of the top level 'record'",
+            )
+        })?;
+        Ok(Some(root_name))
+    }
+
+    fn parse_sanitize_field_names(&mut self) -> Result<Option<bool>> {
+        let Some(value) = self.find("SANITIZE_FIELD_NAMES") else {
+            return Ok(None);
+        };
+        let sanitize = match value.logical_type()?.id()? {
+            LogicalTypeID::Boolean => value.get::<bool>()?,
+            _ => None,
+        };
+        let sanitize = sanitize.ok_or_else(|| {
+            invalid_input("SANITIZE_FIELD_NAMES requires a non-NULL BOOLEAN value")
+        })?;
+        Ok(Some(sanitize))
+    }
+
     fn parse_codec(&mut self) -> Result<String> {
         let Some(value) = self.find_with_value("CODEC")? else {
             return Ok(String::new());
@@ -141,7 +167,7 @@ pub struct AvroCopyBindData {
     columns: Vec<ColumnEncoder>,
 }
 
-fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindData> {
+fn bound_columns(bind_info: &CopyToBindInfo) -> Result<(Vec<String>, Vec<LogicalType>)> {
     let mut names = Vec::new();
     let mut types = Vec::new();
     for index in 0..bind_info.column_count()? {
@@ -149,6 +175,11 @@ fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindDat
         names.push(name.to_owned());
         types.push(logical_type);
     }
+    Ok((names, types))
+}
+
+fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindData> {
+    let (names, types) = bound_columns(bind_info)?;
 
     let mut options = CopyOptions::new(bind_info)?;
     let metadata = options.parse_metadata()?;
@@ -157,21 +188,11 @@ fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindDat
     if let Some(value) = options.find_with_value("FIELD_IDS")? {
         generator.field_ids = parse_field_ids(context, value, &names, &types)?;
     }
-    if let Some(value) = options.find_with_value("ROOT_NAME")? {
-        generator.root_name = varchar_option(value)?.ok_or_else(|| {
-            invalid_input(
-                "'ROOT_NAME' is expected to be provided as VARCHAR, this is used for the name of the top level 'record'",
-            )
-        })?;
+    if let Some(root_name) = options.parse_root_name()? {
+        generator.root_name = root_name;
     }
-    if let Some(value) = options.find("SANITIZE_FIELD_NAMES") {
-        let sanitize = match value.logical_type()?.id()? {
-            LogicalTypeID::Boolean => value.get::<bool>()?,
-            _ => None,
-        };
-        generator.sanitize_field_names = sanitize.ok_or_else(|| {
-            invalid_input("SANITIZE_FIELD_NAMES requires a non-NULL BOOLEAN value")
-        })?;
+    if let Some(sanitize) = options.parse_sanitize_field_names()? {
+        generator.sanitize_field_names = sanitize;
     }
     let schema_json = generator.generate()?;
 

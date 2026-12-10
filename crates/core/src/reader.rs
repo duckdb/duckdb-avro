@@ -228,19 +228,8 @@ impl ScanState {
         let capacity = output.capacity()?;
         let mut count = 0;
         while count < capacity {
-            let (block, data) = match self.block {
-                Some(selected) => selected,
-                None => {
-                    let Some(index) = self.blocks.next() else {
-                        break;
-                    };
-                    let block = file.info.blocks[index];
-                    let data = self.select_block(file, &block)?;
-                    self.block = Some((block, data));
-                    self.position = 0;
-                    self.rows_read = 0;
-                    (block, data)
-                }
+            let Some((block, data)) = self.current_block(file)? else {
+                break;
             };
             let bytes = match data {
                 BlockData::File { offset, size } => &file.buffer[offset..offset + size],
@@ -268,7 +257,26 @@ impl ScanState {
                 self.block = None;
             }
         }
+        self.fill(output, count)
+    }
 
+    // The block being read, or the next one the scan claimed when the last one is done.
+    fn current_block(&mut self, file: &AvroFile) -> Result<Option<(BlockInfo, BlockData)>> {
+        if let Some(selected) = self.block {
+            return Ok(Some(selected));
+        }
+        let Some(index) = self.blocks.next() else {
+            return Ok(None);
+        };
+        let block = file.info.blocks[index];
+        let data = self.select_block(file, &block)?;
+        self.block = Some((block, data));
+        self.position = 0;
+        self.rows_read = 0;
+        Ok(Some((block, data)))
+    }
+
+    fn fill(&self, output: &mut DataChunk<'_>, count: usize) -> Result<()> {
         for (index, column) in self.rows.columns().iter().enumerate() {
             let mut vector = output.get_vector_at_mut::<Unknown>(index)?;
             vector.set_size(count)?;
