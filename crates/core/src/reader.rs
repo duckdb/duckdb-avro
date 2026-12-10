@@ -38,8 +38,8 @@ use crate::avro::codec::Codec;
 use crate::avro::container::{BlockInfo, FileInfo};
 use crate::decode::{Column, fill_vector, read_union_branch, skip};
 use crate::error::{binder, internal, invalid_input};
-use crate::file::{FileArgument, read_file};
-use crate::types::{AvroColumn, AvroType, transform_avro_type, transform_schema};
+use crate::file::FileArgument;
+use crate::types::{AvroColumn, AvroType, transform_schema};
 
 const SINGLE_FILE_FUNCTION: &str = "read_single_avro_file";
 const BATCH_ROWS: u64 = 2048;
@@ -59,7 +59,7 @@ pub struct AvroFile {
 
 impl AvroFile {
     fn open(context: &Context, file: &FileArgument) -> Result<AvroFile> {
-        let buffer = read_file(context, file)?;
+        let buffer = file.read(context)?;
         let info = FileInfo::parse(&buffer)?;
         let schema = &info.schema;
         let root_name = schema
@@ -68,7 +68,7 @@ impl AvroFile {
             .map_or("avro_schema", |(name, _)| name)
             .to_owned();
         let avro_type = transform_schema(schema, schema.root())?;
-        let root = transform_avro_type(context, &root_name, &avro_type)?;
+        let root = avro_type.to_column(context, &root_name)?;
         let root_is_struct = root.logical_type.id()? == LogicalTypeID::Struct;
         let columns = if root_is_struct {
             root.children
@@ -298,7 +298,7 @@ impl TableFunctionCallbacks for AvroScan {
                 "{SINGLE_FILE_FUNCTION} requires a constant file argument"
             ))
         })?;
-        let file = AvroFile::open(context, &FileArgument::parse(&file)?)?;
+        let file = AvroFile::open(context, &FileArgument::try_from(&file)?)?;
         for column in &file.columns {
             bind_handle.add_result_column(&column.name, &column.logical_type)?;
         }

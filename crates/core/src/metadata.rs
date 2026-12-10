@@ -19,7 +19,7 @@ use duckdb_neo::{
 use crate::avro::PrefixError;
 use crate::avro::container::FileInfo;
 use crate::error::binder;
-use crate::file::{FileArgument, read_file};
+use crate::file::FileArgument;
 
 #[derive(Debug)]
 pub struct MetadataState {
@@ -62,7 +62,7 @@ impl DataSourceInitGlobalCallbacks for MetadataSource {
         path: &String,
         _info: InitGlobalInfo<'_>,
     ) -> Result<MetadataState> {
-        let buffer = read_file(context, &FileArgument::from(path.clone()))?;
+        let buffer = FileArgument::from(path.clone()).read(context)?;
         let info = FileInfo::parse_header(&buffer).prefixed("Failed to read Avro file: ")?;
         let entries = info
             .metadata

@@ -66,7 +66,7 @@ impl FileInfo {
                 let name = name.split(|&b| b == 0).next().unwrap_or_default();
                 std::str::from_utf8(name)
                     .ok()
-                    .and_then(|name| Codec::from_name(name).ok())
+                    .and_then(|name| name.parse::<Codec>().ok())
                     .ok_or_else(|| AvroError::new("File header contains an unknown codec"))?
             }
         };

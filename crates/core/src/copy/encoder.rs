@@ -13,10 +13,11 @@ use duckdb_neo::{
     vector::{ReadableNativeElement, Unknown, Vector, VectorReader},
 };
 
-use super::schema::{EMPTY_STRUCT_MARKER, decimal_fixed_size, struct_children, type_param};
+use super::schema::{EMPTY_STRUCT_MARKER, decimal_fixed_size};
 use crate::avro::binary::AvroWrite;
 use crate::avro::schema::{Node, NodeId, Schema};
 use crate::error::{internal, invalid_input};
+use crate::logical_type::NestedLogicalType;
 use crate::types::{DecimalStorage, EnumIndexWidth};
 
 #[derive(Debug)]
@@ -152,7 +153,8 @@ impl ColumnEncoder {
                 let Node::Record { fields, .. } = schema.node(node) else {
                     return Err(schema_mismatch(logical_type));
                 };
-                let children = struct_children(logical_type)?
+                let children = logical_type
+                    .struct_children()?
                     .into_iter()
                     .enumerate()
                     .filter(|(_, (name, _))| name != EMPTY_STRUCT_MARKER)
@@ -177,7 +179,7 @@ impl ColumnEncoder {
                     return Err(schema_mismatch(logical_type));
                 };
                 EncoderKind::List(Box::new(ColumnEncoder::new(
-                    &type_param(logical_type, 0)?,
+                    &logical_type.type_param(0)?,
                     schema,
                     *items,
                 )?))
@@ -194,12 +196,12 @@ impl ColumnEncoder {
                 };
                 EncoderKind::Map {
                     key: Box::new(ColumnEncoder::new(
-                        &type_param(logical_type, 0)?,
+                        &logical_type.type_param(0)?,
                         schema,
                         key.schema,
                     )?),
                     value: Box::new(ColumnEncoder::new(
-                        &type_param(logical_type, 1)?,
+                        &logical_type.type_param(1)?,
                         schema,
                         value.schema,
                     )?),
@@ -224,7 +226,7 @@ impl ColumnEncoder {
     }
 
     fn union(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
-        let members = struct_children(logical_type)?;
+        let members = logical_type.struct_children()?;
         let (nullable, branches) = union_branches(schema, node, members.len())
             .ok_or_else(|| schema_mismatch(logical_type))?;
         let members = members

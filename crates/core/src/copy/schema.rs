@@ -6,13 +6,13 @@ use duckdb_neo::{
     Result,
     logical_type::{LogicalType, LogicalTypeID},
     types::DecimalSignature,
-    value::Value,
 };
 use serde_json::{Map, Value as Json, json};
 
 use crate::avro::schema::is_avro_identifier;
-use crate::error::{binder, internal, invalid_input, not_implemented};
+use crate::error::{binder, invalid_input, not_implemented};
 use crate::field_ids::{ChildFieldIds, FieldId};
+use crate::logical_type::NestedLogicalType;
 
 /// The child DuckDB adds to a STRUCT without fields; it has no Avro counterpart.
 pub const EMPTY_STRUCT_MARKER: &str = "__duckdb_empty_struct_marker";
@@ -34,40 +34,6 @@ pub fn decimal_fixed_size(width: u32) -> Result<usize> {
                 DECIMAL_BITS_REQUIRED.len() - 1
             ))
         })
-}
-
-/// The type a parameter of a nested type holds.
-pub fn param_type(value: &Value) -> Result<LogicalType> {
-    value
-        .get::<LogicalType>()?
-        .ok_or_else(|| internal("Type parameter is not a type"))
-}
-
-/// The type of the `index`th parameter of a LIST, MAP or STRUCT type.
-pub fn type_param(logical_type: &LogicalType, index: usize) -> Result<LogicalType> {
-    param_type(&logical_type.get_param(index)?.1)
-}
-
-/// The field names and types of a STRUCT type, or the member names and types of a UNION type.
-pub fn struct_children(logical_type: &LogicalType) -> Result<Vec<(String, LogicalType)>> {
-    let mut children = Vec::new();
-    for (name, value) in logical_type.get_params()? {
-        children.push((name, param_type(&value)?));
-    }
-    Ok(children)
-}
-
-// The symbols of an ENUM type, in dictionary order.
-fn enum_symbols(logical_type: &LogicalType) -> Result<Vec<String>> {
-    let mut symbols = Vec::new();
-    for (_, value) in logical_type.get_params()? {
-        symbols.push(
-            value
-                .get::<String>()?
-                .ok_or_else(|| internal("ENUM symbol is not a string"))?,
-        );
-    }
-    Ok(symbols)
 }
 
 fn avro_type_name(logical_type: &LogicalType) -> Result<&'static str> {
@@ -261,7 +227,7 @@ impl<'a> SchemaGenerator<'a> {
     }
 
     fn union(&mut self, logical_type: &LogicalType, field_id: Option<&FieldId>) -> Result<Json> {
-        let members = struct_children(logical_type)?;
+        let members = logical_type.struct_children()?;
         let mut branches = Vec::with_capacity(members.len());
         // Avro tells the branches of a union apart by type, and named types by name.
         let mut unnamed_members: HashMap<&str, &str> = HashMap::new();
@@ -304,18 +270,18 @@ impl<'a> SchemaGenerator<'a> {
         object.insert("type".to_owned(), Json::from(avro_type));
         match id {
             LogicalTypeID::Struct => {
-                return self.record(&struct_children(logical_type)?, field_id, preset_name);
+                return self.record(&logical_type.struct_children()?, field_id, preset_name);
             }
             LogicalTypeID::Union => return self.union(logical_type, field_id),
             LogicalTypeID::Enum => {
-                let symbols = enum_symbols(logical_type)?;
+                let symbols = logical_type.enum_symbols()?;
                 for symbol in &symbols {
                     verify_enum_symbol(symbol)?;
                 }
                 object.insert("symbols".to_owned(), Json::from(symbols));
             }
             LogicalTypeID::List => {
-                let child_type = type_param(logical_type, 0)?;
+                let child_type = logical_type.type_param(0)?;
                 let element_field_id = child_field_id(field_id, "list");
                 let element_name = match element_field_id {
                     Some(element) if child_type.id()? == LogicalTypeID::Struct => {
@@ -336,8 +302,8 @@ impl<'a> SchemaGenerator<'a> {
             LogicalTypeID::Map => {
                 object.insert("logicalType".to_owned(), Json::from("map"));
                 let entries = [
-                    ("key".to_owned(), type_param(logical_type, 0)?),
-                    ("value".to_owned(), type_param(logical_type, 1)?),
+                    ("key".to_owned(), logical_type.type_param(0)?),
+                    ("value".to_owned(), logical_type.type_param(1)?),
                 ];
                 let entries_name = match (
                     child_field_id(field_id, "key"),

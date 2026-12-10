@@ -131,6 +131,17 @@ fn timestamp_millis_to_micros(millis: i64) -> Result<i64> {
     })
 }
 
+impl Conversion {
+    fn apply(self, value: i64) -> Result<i64> {
+        match self {
+            Conversion::TimeMillis => time_millis_to_micros(value),
+            Conversion::TimeMicros => checked_time_micros(value),
+            Conversion::TimestampMillis => timestamp_millis_to_micros(value),
+            _ => Ok(value),
+        }
+    }
+}
+
 fn duration_to_interval(bytes: &[u8]) -> Result<IntervalValue> {
     let part = |index: usize| {
         let mut word = [0u8; 4];
@@ -564,12 +575,7 @@ impl Column {
             }
             Data::Long { conversion, values } => {
                 let value = read_integer(decoder, kind)?;
-                values.push(match conversion {
-                    Conversion::TimeMillis => time_millis_to_micros(value)?,
-                    Conversion::TimeMicros => checked_time_micros(value)?,
-                    Conversion::TimestampMillis => timestamp_millis_to_micros(value)?,
-                    _ => value,
-                });
+                values.push(conversion.apply(value)?);
             }
             Data::Float(values) => {
                 values.push(decoder.read_float().prefixed("Cannot read float value: ")?)

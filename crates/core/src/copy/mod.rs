@@ -184,7 +184,7 @@ fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindDat
     let codec = if codec_name.is_empty() {
         Codec::Null
     } else {
-        Codec::from_name(&codec_name)?
+        codec_name.parse::<Codec>()?
     };
     Ok(AvroCopyBindData {
         schema_json: schema.to_json(),

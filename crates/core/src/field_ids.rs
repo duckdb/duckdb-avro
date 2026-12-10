@@ -9,8 +9,8 @@ use duckdb_neo::{
     value::Value,
 };
 
-use crate::copy::schema::{param_type, type_param};
 use crate::error::{binder, internal, invalid_input};
+use crate::logical_type::{NestedLogicalType, param_type};
 
 const DUCKDB_FIELD_ID: &str = "__duckdb_field_id";
 const DUCKDB_NULLABLE_ID: &str = "__duckdb_nullable";
@@ -84,10 +84,10 @@ pub fn parse_field_ids(
 
 fn child_name_to_type(logical_type: &LogicalType) -> Result<Vec<(String, LogicalType)>> {
     match logical_type.id()? {
-        LogicalTypeID::List => Ok(vec![("list".to_owned(), type_param(logical_type, 0)?)]),
+        LogicalTypeID::List => Ok(vec![("list".to_owned(), logical_type.type_param(0)?)]),
         LogicalTypeID::Map => Ok(vec![
-            ("key".to_owned(), type_param(logical_type, 0)?),
-            ("value".to_owned(), type_param(logical_type, 1)?),
+            ("key".to_owned(), logical_type.type_param(0)?),
+            ("value".to_owned(), logical_type.type_param(1)?),
         ]),
         LogicalTypeID::Struct => {
             let mut result = Vec::new();
