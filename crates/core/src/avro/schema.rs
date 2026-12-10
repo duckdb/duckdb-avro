@@ -10,47 +10,29 @@ use super::error::{AvroError, Result};
 
 pub type NodeId = usize;
 
-/// A schema node. `logical_type` is kept on every primitive but `null`, with the `precision` and `scale` a `decimal`
-/// takes: `None` unless the attribute is a JSON integer that fits an `i64`. Only bytes and fixed render them.
+/// The logical type a primitive (or fixed) is annotated with, and the `precision` and `scale` a `decimal` takes: `None`
+/// unless the attribute is a JSON integer that fits an `i64`. Only bytes and fixed render them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Annotation {
+    pub logical_type: Option<String>,
+    pub precision: Option<i64>,
+    pub scale: Option<i64>,
+}
+
+/// A schema node. Every primitive but `null` keeps its annotation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
     Null,
-    Boolean {
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
-    },
-    Int {
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
-    },
+    Boolean(Annotation),
+    Int(Annotation),
     Long {
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
+        annotation: Annotation,
         adjust_to_utc: Option<bool>,
     },
-    Float {
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
-    },
-    Double {
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
-    },
-    Bytes {
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
-    },
-    String {
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
-    },
+    Float(Annotation),
+    Double(Annotation),
+    Bytes(Annotation),
+    String(Annotation),
     Record {
         name: String,
         namespace: Option<String>,
@@ -65,9 +47,7 @@ pub enum Node {
         name: String,
         namespace: Option<String>,
         size: i64,
-        logical_type: Option<String>,
-        precision: Option<i64>,
-        scale: Option<i64>,
+        annotation: Annotation,
     },
     Array {
         items: NodeId,
@@ -101,6 +81,21 @@ impl Node {
             | Node::Fixed {
                 name, namespace, ..
             } => Some((name, namespace.as_deref())),
+            _ => None,
+        }
+    }
+
+    /// The annotation of a primitive or fixed.
+    pub fn annotation(&self) -> Option<&Annotation> {
+        match self {
+            Node::Boolean(annotation)
+            | Node::Int(annotation)
+            | Node::Long { annotation, .. }
+            | Node::Float(annotation)
+            | Node::Double(annotation)
+            | Node::Bytes(annotation)
+            | Node::String(annotation)
+            | Node::Fixed { annotation, .. } => Some(annotation),
             _ => None,
         }
     }
@@ -173,34 +168,29 @@ impl Schema {
     fn write_json(&self, id: NodeId, parent_namespace: Option<&str>, out: &mut String) {
         match &self.nodes[id] {
             Node::Null => out.push_str("\"null\""),
-            Node::Boolean { logical_type, .. } => write_primitive("boolean", logical_type, out),
-            Node::Int { logical_type, .. } => write_primitive("int", logical_type, out),
+            Node::Boolean(annotation) => write_primitive("boolean", annotation, out),
+            Node::Int(annotation) => write_primitive("int", annotation, out),
             Node::Long {
-                logical_type,
+                annotation,
                 adjust_to_utc,
-                ..
             } => {
                 out.push_str("{\"type\":\"long\"");
-                write_logical_type(logical_type, out);
+                write_logical_type(annotation, out);
                 if let Some(adjust_to_utc) = adjust_to_utc {
                     let _ = write!(out, ",\"adjust-to-utc\":{adjust_to_utc}");
                 }
                 out.push('}');
             }
-            Node::Float { logical_type, .. } => write_primitive("float", logical_type, out),
-            Node::Double { logical_type, .. } => write_primitive("double", logical_type, out),
-            Node::Bytes {
-                logical_type,
-                precision,
-                scale,
-            } => {
+            Node::Float(annotation) => write_primitive("float", annotation, out),
+            Node::Double(annotation) => write_primitive("double", annotation, out),
+            Node::Bytes(annotation) => {
                 out.push_str("{\"type\":\"bytes\"");
-                write_logical_type(logical_type, out);
-                write_number_member("precision", *precision, out);
-                write_number_member("scale", *scale, out);
+                write_logical_type(annotation, out);
+                write_number_member("precision", annotation.precision, out);
+                write_number_member("scale", annotation.scale, out);
                 out.push('}');
             }
-            Node::String { logical_type, .. } => write_primitive("string", logical_type, out),
+            Node::String(annotation) => write_primitive("string", annotation, out),
             Node::Record {
                 name,
                 namespace,
@@ -240,15 +230,13 @@ impl Schema {
                 name,
                 namespace,
                 size,
-                logical_type,
-                precision,
-                scale,
+                annotation,
             } => {
                 write_named_start("fixed", name, namespace.as_deref(), parent_namespace, out);
                 let _ = write!(out, "\"size\":{size}");
-                write_logical_type(logical_type, out);
-                write_number_member("precision", *precision, out);
-                write_number_member("scale", *scale, out);
+                write_logical_type(annotation, out);
+                write_number_member("precision", annotation.precision, out);
+                write_number_member("scale", annotation.scale, out);
                 out.push('}');
             }
             Node::Array {
@@ -322,14 +310,14 @@ fn write_string(value: &str, out: &mut String) {
     out.push('"');
 }
 
-fn write_primitive(type_name: &str, logical_type: &Option<String>, out: &mut String) {
+fn write_primitive(type_name: &str, annotation: &Annotation, out: &mut String) {
     let _ = write!(out, "{{\"type\":\"{type_name}\"");
-    write_logical_type(logical_type, out);
+    write_logical_type(annotation, out);
     out.push('}');
 }
 
-fn write_logical_type(logical_type: &Option<String>, out: &mut String) {
-    if let Some(logical_type) = logical_type {
+fn write_logical_type(annotation: &Annotation, out: &mut String) {
+    if let Some(logical_type) = &annotation.logical_type {
         out.push_str(",\"logicalType\":");
         write_string(logical_type, out);
     }
@@ -389,49 +377,28 @@ impl Parser {
         } else {
             (None, None)
         };
+        let annotation = Annotation {
+            logical_type,
+            precision,
+            scale,
+        };
         let node = match type_name.as_str() {
-            "string" => Node::String {
-                logical_type,
-                precision,
-                scale,
-            },
-            "bytes" => Node::Bytes {
-                logical_type,
-                precision,
-                scale,
-            },
-            "int" => Node::Int {
-                logical_type,
-                precision,
-                scale,
-            },
+            "string" => Node::String(annotation),
+            "bytes" => Node::Bytes(annotation),
+            "int" => Node::Int(annotation),
             "long" => {
-                let adjust_to_utc = match logical_type {
+                let adjust_to_utc = match annotation.logical_type {
                     Some(_) => member(json, "adjust-to-utc").map(|v| v == &Value::Bool(true)),
                     None => None,
                 };
                 Node::Long {
-                    logical_type,
-                    precision,
-                    scale,
+                    annotation,
                     adjust_to_utc,
                 }
             }
-            "float" => Node::Float {
-                logical_type,
-                precision,
-                scale,
-            },
-            "double" => Node::Double {
-                logical_type,
-                precision,
-                scale,
-            },
-            "boolean" => Node::Boolean {
-                logical_type,
-                precision,
-                scale,
-            },
+            "float" => Node::Float(annotation),
+            "double" => Node::Double(annotation),
+            "boolean" => Node::Boolean(annotation),
             "null" => Node::Null,
             "record" => return self.parse_record(json, namespace),
             "error" if !self.strict => return self.parse_record(json, namespace),
@@ -443,7 +410,7 @@ impl Parser {
                 Node::Array {
                     items,
                     element_id: id_member(json, "element-id"),
-                    logical_type,
+                    logical_type: annotation.logical_type,
                 }
             }
             "map" => {
@@ -568,9 +535,11 @@ impl Parser {
             name,
             namespace,
             size,
-            logical_type: string_member(json, "logicalType"),
-            precision: integer_member(json, "precision"),
-            scale: integer_member(json, "scale"),
+            annotation: Annotation {
+                logical_type: string_member(json, "logicalType"),
+                precision: integer_member(json, "precision"),
+                scale: integer_member(json, "scale"),
+            },
         });
         self.register(full_name, id, "fixed")?;
         Ok(id)
@@ -1032,9 +1001,11 @@ mod tests {
         assert_eq!(
             schema.node(fields[1].schema),
             &Node::Long {
-                logical_type: None,
-                precision: None,
-                scale: None,
+                annotation: Annotation {
+                    logical_type: None,
+                    precision: None,
+                    scale: None
+                },
                 adjust_to_utc: None
             }
         );

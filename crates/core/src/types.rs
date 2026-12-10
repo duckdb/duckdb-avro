@@ -172,7 +172,7 @@ impl AvroColumn {
 
 const MAX_DECIMAL_PRECISION: i64 = 38;
 
-enum Annotation {
+enum LogicalKind {
     Date,
     TimeMillis,
     TimeMicros,
@@ -187,102 +187,59 @@ enum Annotation {
     Duration,
 }
 
-fn logical_type_of(node: &Node) -> Option<(&str, Option<i64>, Option<i64>)> {
-    match node {
-        Node::Boolean {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Int {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Long {
-            logical_type,
-            precision,
-            scale,
-            ..
-        }
-        | Node::Float {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Double {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Bytes {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::String {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Fixed {
-            logical_type,
-            precision,
-            scale,
-            ..
-        } => Some((logical_type.as_deref()?, *precision, *scale)),
-        _ => None,
+impl LogicalKind {
+    fn of(node: &Node) -> Option<LogicalKind> {
+        // Unknown logical types and invalid decimals are ignored, as the specification asks: the underlying
+        // type is read
+        let utc = matches!(
+            node,
+            Node::Long {
+                adjust_to_utc: Some(true),
+                ..
+            }
+        );
+        let annotation = node.annotation()?;
+        Some(match annotation.logical_type.as_deref()? {
+            "date" => LogicalKind::Date,
+            "decimal" => {
+                let precision = annotation.precision?;
+                let scale = annotation.scale.unwrap_or(0);
+                if !(1..=MAX_DECIMAL_PRECISION).contains(&precision)
+                    || !(0..=precision).contains(&scale)
+                {
+                    return None;
+                }
+                LogicalKind::Decimal {
+                    precision: precision as u8,
+                    scale: scale as u8,
+                }
+            }
+            "time-millis" => LogicalKind::TimeMillis,
+            "time-micros" => LogicalKind::TimeMicros,
+            "timestamp-millis" => LogicalKind::TimestampMillis { utc },
+            "timestamp-micros" => LogicalKind::TimestampMicros { utc },
+            "timestamp-nanos" => LogicalKind::TimestampNanos { utc },
+            "local-timestamp-millis" => LogicalKind::LocalTimestampMillis,
+            "local-timestamp-micros" => LogicalKind::LocalTimestampMicros,
+            "local-timestamp-nanos" => LogicalKind::LocalTimestampNanos,
+            "uuid" => LogicalKind::Uuid,
+            "duration" => LogicalKind::Duration,
+            _ => return None,
+        })
     }
-}
-
-fn annotation(node: &Node) -> Option<Annotation> {
-    // Unknown logical types and invalid decimals are ignored, as the specification asks: the underlying type is read
-    let utc = matches!(
-        node,
-        Node::Long {
-            adjust_to_utc: Some(true),
-            ..
-        }
-    );
-    let (logical_type, precision, scale) = logical_type_of(node)?;
-    Some(match logical_type {
-        "date" => Annotation::Date,
-        "decimal" => {
-            let precision = precision?;
-            let scale = scale.unwrap_or(0);
-            if !(1..=MAX_DECIMAL_PRECISION).contains(&precision)
-                || !(0..=precision).contains(&scale)
-            {
-                return None;
-            }
-            Annotation::Decimal {
-                precision: precision as u8,
-                scale: scale as u8,
-            }
-        }
-        "time-millis" => Annotation::TimeMillis,
-        "time-micros" => Annotation::TimeMicros,
-        "timestamp-millis" => Annotation::TimestampMillis { utc },
-        "timestamp-micros" => Annotation::TimestampMicros { utc },
-        "timestamp-nanos" => Annotation::TimestampNanos { utc },
-        "local-timestamp-millis" => Annotation::LocalTimestampMillis,
-        "local-timestamp-micros" => Annotation::LocalTimestampMicros,
-        "local-timestamp-nanos" => Annotation::LocalTimestampNanos,
-        "uuid" => Annotation::Uuid,
-        "duration" => Annotation::Duration,
-        _ => return None,
-    })
 }
 
 fn unsupported_annotation(node: &Node, type_name: &str) -> duckdb_neo::Error {
     invalid_input(format!(
         "Avro logical type '{}' is not supported on Avro type '{type_name}'",
-        logical_type_of(node).map_or("", |(logical_type, ..)| logical_type)
+        node.annotation()
+            .and_then(|annotation| annotation.logical_type.as_deref())
+            .unwrap_or("")
     ))
 }
 
 fn primitive(node: &Node) -> Result<AvroType> {
-    let annotation = annotation(node);
+    let logical_kind = LogicalKind::of(node);
     let timestamp = |utc: bool| {
         if utc {
             LogicalTypeID::TimestampTz
@@ -290,83 +247,85 @@ fn primitive(node: &Node) -> Result<AvroType> {
             LogicalTypeID::Timestamp
         }
     };
-    Ok(match (node, annotation) {
-        (Node::Boolean { .. }, None) => AvroType::new(AvroKind::Boolean, LogicalTypeID::Boolean),
-        (Node::Boolean { .. }, Some(_)) => return Err(unsupported_annotation(node, "boolean")),
-        (Node::Float { .. }, None) => AvroType::new(AvroKind::Float, LogicalTypeID::Float),
-        (Node::Float { .. }, Some(_)) => return Err(unsupported_annotation(node, "float")),
-        (Node::Double { .. }, None) => AvroType::new(AvroKind::Double, LogicalTypeID::Double),
-        (Node::Double { .. }, Some(_)) => return Err(unsupported_annotation(node, "double")),
-        (Node::Int { .. }, annotation) => match annotation {
+    Ok(match (node, logical_kind) {
+        (Node::Boolean(_), None) => AvroType::new(AvroKind::Boolean, LogicalTypeID::Boolean),
+        (Node::Boolean(_), Some(_)) => return Err(unsupported_annotation(node, "boolean")),
+        (Node::Float(_), None) => AvroType::new(AvroKind::Float, LogicalTypeID::Float),
+        (Node::Float(_), Some(_)) => return Err(unsupported_annotation(node, "float")),
+        (Node::Double(_), None) => AvroType::new(AvroKind::Double, LogicalTypeID::Double),
+        (Node::Double(_), Some(_)) => return Err(unsupported_annotation(node, "double")),
+        (Node::Int(_), logical_kind) => match logical_kind {
             None => AvroType::new(AvroKind::Int, LogicalTypeID::Integer),
-            Some(Annotation::Date) => AvroType::new(AvroKind::Int, LogicalTypeID::Date),
-            Some(Annotation::TimeMillis) => AvroType::with_conversion(
+            Some(LogicalKind::Date) => AvroType::new(AvroKind::Int, LogicalTypeID::Date),
+            Some(LogicalKind::TimeMillis) => AvroType::with_conversion(
                 AvroKind::Int,
                 LogicalTypeID::Time,
                 Conversion::TimeMillis,
             ),
             Some(_) => return Err(unsupported_annotation(node, "int")),
         },
-        (Node::Long { .. }, annotation) => {
+        (Node::Long { .. }, logical_kind) => {
             let long = |type_id| AvroType::new(AvroKind::Long, type_id);
             let millis = |type_id| {
                 AvroType::with_conversion(AvroKind::Long, type_id, Conversion::TimestampMillis)
             };
-            match annotation {
+            match logical_kind {
                 None => long(LogicalTypeID::BigInt),
-                Some(Annotation::TimeMicros) => AvroType::with_conversion(
+                Some(LogicalKind::TimeMicros) => AvroType::with_conversion(
                     AvroKind::Long,
                     LogicalTypeID::Time,
                     Conversion::TimeMicros,
                 ),
-                Some(Annotation::TimestampMillis { utc }) => millis(timestamp(utc)),
-                Some(Annotation::TimestampMicros { utc }) => long(timestamp(utc)),
-                Some(Annotation::TimestampNanos { utc: true }) => {
+                Some(LogicalKind::TimestampMillis { utc }) => millis(timestamp(utc)),
+                Some(LogicalKind::TimestampMicros { utc }) => long(timestamp(utc)),
+                Some(LogicalKind::TimestampNanos { utc: true }) => {
                     long(LogicalTypeID::TimestampTzNs)
                 }
-                Some(Annotation::TimestampNanos { utc: false }) => long(LogicalTypeID::TimestampNs),
-                Some(Annotation::LocalTimestampMillis) => millis(LogicalTypeID::Timestamp),
-                Some(Annotation::LocalTimestampMicros) => long(LogicalTypeID::Timestamp),
-                Some(Annotation::LocalTimestampNanos) => long(LogicalTypeID::TimestampNs),
+                Some(LogicalKind::TimestampNanos { utc: false }) => {
+                    long(LogicalTypeID::TimestampNs)
+                }
+                Some(LogicalKind::LocalTimestampMillis) => millis(LogicalTypeID::Timestamp),
+                Some(LogicalKind::LocalTimestampMicros) => long(LogicalTypeID::Timestamp),
+                Some(LogicalKind::LocalTimestampNanos) => long(LogicalTypeID::TimestampNs),
                 Some(_) => return Err(unsupported_annotation(node, "long")),
             }
         }
-        (Node::String { .. }, annotation) => match annotation {
+        (Node::String(_), logical_kind) => match logical_kind {
             None => AvroType::new(AvroKind::String, LogicalTypeID::Varchar),
-            Some(Annotation::Uuid) => AvroType::with_conversion(
+            Some(LogicalKind::Uuid) => AvroType::with_conversion(
                 AvroKind::String,
                 LogicalTypeID::Uuid,
                 Conversion::UuidText,
             ),
             Some(_) => return Err(unsupported_annotation(node, "string")),
         },
-        (Node::Bytes { .. }, annotation) => match annotation {
+        (Node::Bytes(_), logical_kind) => match logical_kind {
             None => AvroType::new(AvroKind::Bytes, LogicalTypeID::Blob),
-            Some(Annotation::Decimal { precision, scale }) => {
+            Some(LogicalKind::Decimal { precision, scale }) => {
                 AvroType::decimal(AvroKind::Bytes, precision, scale)
             }
             Some(_) => return Err(unsupported_annotation(node, "bytes")),
         },
-        (Node::Fixed { size, .. }, annotation) => {
-            let mut result = match annotation {
+        (Node::Fixed { size, .. }, logical_kind) => {
+            let mut result = match logical_kind {
                 None => AvroType::new(AvroKind::Fixed, LogicalTypeID::Blob),
-                Some(Annotation::Decimal { precision, scale }) => {
+                Some(LogicalKind::Decimal { precision, scale }) => {
                     AvroType::decimal(AvroKind::Fixed, precision, scale)
                 }
-                Some(Annotation::Uuid) if *size == 16 => {
+                Some(LogicalKind::Uuid) if *size == 16 => {
                     AvroType::new(AvroKind::Fixed, LogicalTypeID::Uuid)
                 }
-                Some(Annotation::Uuid) => {
+                Some(LogicalKind::Uuid) => {
                     return Err(invalid_configuration(
                         "logical type is uuid, but size != 16",
                     ));
                 }
-                Some(Annotation::Duration) if *size == 12 => AvroType::with_conversion(
+                Some(LogicalKind::Duration) if *size == 12 => AvroType::with_conversion(
                     AvroKind::Fixed,
                     LogicalTypeID::Interval,
                     Conversion::Duration,
                 ),
-                Some(Annotation::Duration) => {
+                Some(LogicalKind::Duration) => {
                     return Err(invalid_input(
                         "Avro logical type 'duration' requires a fixed of size 12",
                     ));
@@ -428,13 +387,13 @@ fn transform_kind(schema: &Schema, id: NodeId, state: &mut TransformState) -> Re
     let node = schema.node(id);
     Ok(match node {
         Node::Null => AvroType::new(AvroKind::Null, LogicalTypeID::SqlNull),
-        Node::Boolean { .. }
-        | Node::Int { .. }
+        Node::Boolean(_)
+        | Node::Int(_)
         | Node::Long { .. }
-        | Node::Float { .. }
-        | Node::Double { .. }
-        | Node::Bytes { .. }
-        | Node::String { .. }
+        | Node::Float(_)
+        | Node::Double(_)
+        | Node::Bytes(_)
+        | Node::String(_)
         | Node::Fixed { .. } => primitive(node)?,
         Node::Union { branches } => {
             let mut result = AvroType::new(AvroKind::Union, LogicalTypeID::Union);
