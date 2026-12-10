@@ -67,6 +67,24 @@ fn query_text(conn: &Connection, sql: &str) -> Result<Vec<String>> {
     Ok(rows)
 }
 
+fn longs(values: &[i64]) -> Vec<u8> {
+    let mut data = Vec::new();
+    values
+        .iter()
+        .for_each(|value| write_long(&mut data, *value));
+    data
+}
+
+fn write_optional_long(data: &mut Vec<u8>, value: Option<i64>) {
+    match value {
+        Some(value) => {
+            write_long(data, 1);
+            write_long(data, value);
+        }
+        None => write_long(data, 0),
+    }
+}
+
 fn record_schema(fields: &str) -> String {
     format!(r#"{{"type":"record","name":"root","fields":[{fields}]}}"#)
 }
@@ -192,11 +210,7 @@ fn malformed_blocks_are_errors() -> Result<()> {
         ),
     ];
     for (name, count, values, message) in cases {
-        let mut data = Vec::new();
-        values
-            .iter()
-            .for_each(|value| write_long(&mut data, *value));
-        let file = TempFile::new(name, &schema, &[(count, data)]);
+        let file = TempFile::new(name, &schema, &[(count, longs(values))]);
         let error = query_text(&conn, &format!("FROM read_avro('{}')", file.path())).unwrap_err();
         assert!(error.message.contains(message), "{name}: {}", error.message);
     }
@@ -554,10 +568,7 @@ fn times_range_up_to_midnight() -> Result<()> {
         r#"{"name":"ms","type":{"type":"int","logicalType":"time-millis"}},"#,
         r#"{"name":"us","type":{"type":"long","logicalType":"time-micros"}}"#
     ));
-    let mut data = Vec::new();
-    for value in [0, 0, 86_400_000, 86_400_000_000] {
-        write_long(&mut data, value);
-    }
+    let data = longs(&[0, 0, 86_400_000, 86_400_000_000]);
     let file = TempFile::new("time_bounds", &schema, &[(2, data)]);
     let conn = connect()?;
     assert_eq!(
@@ -586,11 +597,7 @@ fn times_range_up_to_midnight() -> Result<()> {
             "time-micros value -1 is out of range",
         ),
     ] {
-        let mut data = Vec::new();
-        values
-            .iter()
-            .for_each(|value| write_long(&mut data, *value));
-        let file = TempFile::new(name, &schema, &[(1, data)]);
+        let file = TempFile::new(name, &schema, &[(1, longs(&values))]);
         let error = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
         assert!(error.contains(message), "{name}: {error}");
     }
@@ -604,14 +611,11 @@ fn local_timestamps_have_no_time_zone() -> Result<()> {
         r#"{"name":"us","type":{"type":"long","logicalType":"local-timestamp-micros","adjust-to-utc":true}},"#,
         r#"{"name":"ns","type":{"type":"long","logicalType":"local-timestamp-nanos"}}"#
     ));
-    let mut data = Vec::new();
-    for value in [
+    let data = longs(&[
         1_700_000_000_123,
         1_700_000_000_123_456,
         1_700_000_000_123_456_789,
-    ] {
-        write_long(&mut data, value);
-    }
+    ]);
     let file = TempFile::new("local_timestamps", &schema, &[(1, data)]);
     let conn = connect()?;
     assert_eq!(
@@ -628,25 +632,18 @@ fn local_timestamps_have_no_time_zone() -> Result<()> {
 #[test]
 fn zero_count_blocks_are_read_through() -> Result<()> {
     let schema = record_schema(r#"{"name":"a","type":"long"}"#);
-    let rows = |values: &[i64]| {
-        let mut data = Vec::new();
-        values
-            .iter()
-            .for_each(|value| write_long(&mut data, *value));
-        data
-    };
     let many: Vec<i64> = (0..3000).collect();
     let file = TempFile::new(
         "zero_count_blocks",
         &schema,
         &[
             (0, Vec::new()),
-            (1, rows(&[1])),
+            (1, longs(&[1])),
             (0, Vec::new()),
             (0, Vec::new()),
-            (3000, rows(&many)),
+            (3000, longs(&many)),
             (0, Vec::new()),
-            (2, rows(&[2, 3])),
+            (2, longs(&[2, 3])),
             (0, Vec::new()),
         ],
     );
@@ -656,7 +653,7 @@ fn zero_count_blocks_are_read_through() -> Result<()> {
     let file = TempFile::new(
         "zero_count_trailing",
         &schema,
-        &[(1, rows(&[1])), (0, rows(&[2]))],
+        &[(1, longs(&[1])), (0, longs(&[2]))],
     );
     let error = read_error(&conn, &format!("FROM read_avro('{}')", file.path()));
     assert!(
@@ -719,13 +716,7 @@ fn duplicate_map_keys_move_nulls() -> Result<()> {
         write_long(&mut data, 3);
         for (key, value) in entries {
             write_bytes(&mut data, key.as_bytes());
-            match value {
-                Some(value) => {
-                    write_long(&mut data, 1);
-                    write_long(&mut data, value);
-                }
-                None => write_long(&mut data, 0),
-            }
+            write_optional_long(&mut data, value);
         }
         write_long(&mut data, 0);
     }
@@ -918,10 +909,7 @@ fn timestamp_millis_extremes() -> Result<()> {
         r#"{"name":"local","type":{"type":"long","logicalType":"local-timestamp-millis"}}"#
     ));
     let largest = i64::MAX / 1000;
-    let mut data = Vec::new();
-    for value in [i64::MAX, -i64::MAX, -i64::MAX, i64::MAX, largest, -largest] {
-        write_long(&mut data, value);
-    }
+    let data = longs(&[i64::MAX, -i64::MAX, -i64::MAX, i64::MAX, largest, -largest]);
     let file = TempFile::new("timestamp_millis_extremes", &schema, &[(3, data)]);
     let conn = connect()?;
     let sql = format!(
@@ -973,13 +961,6 @@ fn nulls_and_dropped_map_items_span_chunks() -> Result<()> {
         ),
         entry = entry
     ));
-    let nullable_long = |data: &mut Vec<u8>, value: Option<i64>| match value {
-        Some(value) => {
-            write_long(data, 1);
-            write_long(data, value);
-        }
-        None => write_long(data, 0),
-    };
     let rows = 5000i64;
     let mut blocks = Vec::new();
     for start in (0..rows).step_by(1000) {
@@ -1005,10 +986,10 @@ fn nulls_and_dropped_map_items_span_chunks() -> Result<()> {
             write_long(&mut data, entries.len() as i64);
             for (key, value) in entries {
                 write_bytes(&mut data, key.as_bytes());
-                nullable_long(&mut data, *value);
+                write_optional_long(&mut data, *value);
             }
             write_long(&mut data, 0);
-            nullable_long(&mut data, (i % 3 != 0).then_some(i));
+            write_optional_long(&mut data, (i % 3 != 0).then_some(i));
         }
         blocks.push((0, Vec::new()));
         blocks.push((1000, data));

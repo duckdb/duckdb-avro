@@ -1,31 +1,12 @@
 //! `COPY ... TO (FORMAT AVRO)`: the layout of the written files, their schema and RETURN_STATS.
 
-use std::path::PathBuf;
+mod common;
 
 use avro_core::avro::binary::{write_bytes, write_double, write_float, write_int, write_long};
 use avro_core::avro::codec::Codec;
 use avro_core::avro::container::FileInfo;
-use duckdb_neo::{
-    Parameters, Result,
-    connection::Connection,
-    environment::{Environment, StorageLocation},
-    vector::Unknown,
-};
-
-fn connect() -> Result<Connection> {
-    let conn = Environment::new()?
-        .open(StorageLocation::InMemory)?
-        .connect()?;
-    avro_core::copy::copy_function().register(&conn)?;
-    Ok(conn)
-}
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("avro_copy_files_{}_{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use common::{connect, test_dir};
+use duckdb_neo::{Parameters, Result, connection::Connection, vector::Unknown};
 
 fn path(dir: &std::path::Path, file: &str) -> String {
     dir.join(file).to_str().unwrap().to_owned()

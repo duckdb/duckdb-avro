@@ -8,6 +8,7 @@ fn test_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test")
 }
 
+// The corpus is left out unless the walk starts inside it.
 fn avro_files(dir: &Path, files: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -75,17 +76,7 @@ fn every_test_file_parses_and_decodes() {
 #[test]
 fn corpus_schemas_render_as_json_that_parses_back() {
     let mut files = Vec::new();
-    let mut sources = vec![test_dir().join("corpus")];
-    while let Some(dir) = sources.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                sources.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "avro") {
-                files.push(path);
-            }
-        }
-    }
+    avro_files(&test_dir().join("corpus"), &mut files);
     assert!(files.len() > 1300, "found only {} files", files.len());
     let mut parsed = 0;
     for path in &files {

@@ -1,28 +1,9 @@
 //! `COPY ... TO (FORMAT AVRO)`: the errors of invalid statements, options and data.
 
-use std::path::PathBuf;
+mod common;
 
-use duckdb_neo::{
-    Parameters, Result,
-    connection::Connection,
-    environment::{Environment, StorageLocation},
-    error::DuckDBError,
-};
-
-fn connect() -> Result<Connection> {
-    let conn = Environment::new()?
-        .open(StorageLocation::InMemory)?
-        .connect()?;
-    avro_core::copy::copy_function().register(&conn)?;
-    Ok(conn)
-}
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("avro_copy_errors_{}_{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use common::{connect, test_dir};
+use duckdb_neo::{Parameters, Result, connection::Connection, error::DuckDBError};
 
 fn copy_error(
     conn: &Connection,
@@ -35,10 +16,7 @@ fn copy_error(
         "COPY ({query}) TO '{}' ({options})",
         target.to_str().unwrap()
     );
-    match conn.execute(sql.as_str(), Parameters::None) {
-        Ok(_) => panic!("expected an error from {sql}"),
-        Err(error) => error,
-    }
+    error_of(conn, &sql)
 }
 
 #[track_caller]
