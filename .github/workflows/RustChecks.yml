@@ -45,8 +45,10 @@ jobs:
           python-version: '3.12'
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        # Pinned: rustfmt and clippy change their output between releases
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.0
           components: clippy, rustfmt
 
       - name: Set up sccache
