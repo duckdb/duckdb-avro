@@ -4,7 +4,7 @@ branch rather than a release. Its bindings are generated from the headers of a D
 and with the `C_STRUCT_UNSTABLE` ABI the extension loads only into exactly that build. To move to a newer DuckDB:
 
 - Update the `duckdb-neo` git dependency (`cargo update -p duckdb-neo`) to a revision that matches the DuckDB commit.
-- Set `DUCKDB_COMMIT` in `.github/workflows/RustChecks.yml` to that commit, and rebuild the local tree with
+- Set `DUCKDB_COMMIT` in `.github/workflows/RustChecks.yml` to the full hash of that commit, and rebuild the local tree with
   `make reldebug`.
 
 Once a DuckDB release has the C API duckdb-neo uses, the extension can go back to targeting that release: a

@@ -20,6 +20,10 @@ export DUCKDB_LIB_DIR=$(abspath $(DUCKDB_BUILD))/src
 TARGET_DUCKDB_VERSION=$(shell git -C $(DUCKDB_SOURCE) rev-parse --short=10 HEAD)
 endif
 
+# No Python wheel matches TARGET_DUCKDB_VERSION, so the wheel only serves the configure helpers, and the SQL tests use
+# DuckDB's own test runner instead of the Python one.
+DUCKDB_TEST_VERSION=main
+
 all: configure debug
 
 # Include makefiles from DuckDB

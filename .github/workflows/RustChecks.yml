@@ -14,8 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Keep in step with the DuckDB the duckdb-neo dependency is built against
-  DUCKDB_COMMIT: 17c33f61e20
+  # Keep in step with the DuckDB the duckdb-neo dependency is built against. The full hash: checkout takes a short one
+  # for a branch or tag name
+  DUCKDB_COMMIT: 17c33f61e20eafb5e8fc35e5475a6e25385e6394
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUSTC_WRAPPER: sccache
