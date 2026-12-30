@@ -1,4 +1,5 @@
 #include "avro_copy.hpp"
+#include "avro_type.hpp"
 
 #include "field_ids.hpp"
 
@@ -110,6 +111,11 @@ private:
 //===--------------------------------------------------------------------===//
 // Schema
 //===--------------------------------------------------------------------===//
+//! GetDecimalWidth() returns a uint8_t, which cannot hold the widths DuckDB allows beyond 255
+uint32_t DecimalWidth(const LogicalType &type) {
+	return type.GetParam(0).GetValue().Get<uint32_t>();
+}
+
 std::string ConvertTypeToAvro(const LogicalType &type) {
 	switch (type.GetTypeId()) {
 	case LogicalTypeId::VARCHAR:
@@ -146,7 +152,12 @@ std::string ConvertTypeToAvro(const LogicalType &type) {
 		// local-timestamp-micros
 		return "long";
 	case LogicalTypeId::UUID:
+		return "fixed";
 	case LogicalTypeId::DECIMAL:
+		if (DecimalWidth(type) > MAX_DECIMAL_WIDTH) {
+			throw NotImplementedError("Avro writer does not support DECIMAL types wider than " +
+			                          std::to_string(MAX_DECIMAL_WIDTH) + " digits, got " + type.ToText());
+		}
 		return "fixed";
 	case LogicalTypeId::LIST:
 		return "array";

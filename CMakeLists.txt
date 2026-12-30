@@ -6,25 +6,37 @@ set(TARGET_NAME avro)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if (EMSCRIPTEN)
+if(EMSCRIPTEN)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC")
-  
-  # _LINKED_LIBS influences only Wasm compilation. DuckDB produces the loadable .wasm by relinking the extension
-  # archive with emcc (-sSIDE_MODULE=2) together with the archives listed here, and nothing else: whatever the
-  # extension links through target_link_libraries() but does not list here is left as an unresolved import. So the
-  # vcpkg libraries, avro-c itself and the C++ API shim all have to appear. Without the last two every avro_* and
-  # duckdb::cxx::* symbol is imported from the host, no engine provides them, and the extension cannot be loaded.
-  set (DUCKDB_EXTENSION_AVRO_LINKED_LIBS
-       "../../vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib/lib*.a $<TARGET_FILE:avro-static> $<TARGET_FILE:duckdb_cpp_api_loadable>")
+
+  # _LINKED_LIBS influences only Wasm compilation. DuckDB produces the loadable
+  # .wasm by relinking the extension archive with emcc (-sSIDE_MODULE=2)
+  # together with the archives listed here, and nothing else: whatever the
+  # extension links through target_link_libraries() but does not list here is
+  # left as an unresolved import. So the vcpkg libraries, avro-c itself and the
+  # C++ API shim all have to appear. Without the last two every avro_* and
+  # duckdb::cxx::* symbol is imported from the host, no engine provides them,
+  # and the extension cannot be loaded.
+  set(DUCKDB_EXTENSION_AVRO_LINKED_LIBS
+      "../../vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib/lib*.a $<TARGET_FILE:avro-static> $<TARGET_FILE:duckdb_cpp_api_loadable>"
+  )
 endif()
 
 # Disable avro-c examples, tests, docs
-set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
-set(THREADSAFE ON CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES
+    OFF
+    CACHE BOOL "" FORCE)
+set(BUILD_TESTS
+    OFF
+    CACHE BOOL "" FORCE)
+set(BUILD_DOCS
+    OFF
+    CACHE BOOL "" FORCE)
+set(THREADSAFE
+    ON
+    CACHE BOOL "" FORCE)
 
 # avro-c still declares an old cmake_minimum_required(). With newer CMake
 # releases we need to raise the policy floor before adding the subdirectory.
@@ -34,9 +46,11 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 add_subdirectory(third_party/avro-c/lang/c EXCLUDE_FROM_ALL)
 
 # Get avro-c include directory
-set(AVRO_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/avro-c/lang/c/src")
+set(AVRO_INCLUDE_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/avro-c/lang/c/src")
 
-# Disable all UBSan checks for avro-static to work around multiple UB issues in avro-c
+# Disable all UBSan checks for avro-static to work around multiple UB issues in
+# avro-c
 if(TARGET avro-static AND NOT MSVC)
   target_compile_options(avro-static PRIVATE -fno-sanitize=undefined)
 endif()
@@ -72,7 +86,8 @@ build_static_extension_capi_unstable(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension_capi_unstable(${TARGET_NAME} ${EXTENSION_SOURCES})
 
 target_include_directories(${EXTENSION_NAME} PRIVATE ${AVRO_INCLUDE_DIR})
-target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE ${AVRO_INCLUDE_DIR})
+target_include_directories(${LOADABLE_EXTENSION_NAME}
+                           PRIVATE ${AVRO_INCLUDE_DIR})
 
 # The loadable extension reaches DuckDB through the extension function table
 target_compile_definitions(${LOADABLE_EXTENSION_NAME}
@@ -83,7 +98,8 @@ target_link_libraries(${EXTENSION_NAME} duckdb_cpp_api avro-static)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_cpp_api_loadable
                       avro-static)
 
-option(AVRO_BUILD_WRITER_TESTS "Build the Avro writer fault-injection tests" OFF)
+option(AVRO_BUILD_WRITER_TESTS "Build the Avro writer fault-injection tests"
+       OFF)
 if(AVRO_BUILD_WRITER_TESTS)
   add_executable(avro_writer_tests test/cpp/test_writer_cleanup.cpp)
   target_include_directories(avro_writer_tests PRIVATE ${AVRO_INCLUDE_DIR})

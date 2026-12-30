@@ -23,20 +23,20 @@ cxx::LogicalType CreateNullType(cxx::Context &context) {
 }
 
 AvroFileBuffer AvroFileBuffer::Read(const cxx::Context &context, const std::string &path) {
-	return Read(context, path, context.GetFileSystem().CreateOpenOptions());
+	return Read(context, path, cxx::FileMetadata::Create());
 }
 
 AvroFileBuffer AvroFileBuffer::Read(const cxx::Context &context, const std::string &path,
-                                    cxx::FileOpenOptions options) {
+                                    const cxx::FileMetadata &metadata) {
 	auto fs = context.GetFileSystem();
-	options.SetFlag(cxx::FileFlags::READ).SetFlag(cxx::FileFlags::EXTERNAL_FILE_CACHE);
-	auto handle = fs.OpenFile(path, options);
+	auto handle = fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::EXTERNAL_FILE_CACHE}, metadata.AsView());
 
 	AvroFileBuffer result;
 	result.size = handle.Size();
 	result.data = std::unique_ptr<char[]>(new char[result.size ? result.size : 1]);
-	if (result.size) {
-		handle.ReadAt(result.data.get(), result.size, 0);
+	//! a read at an offset only comes up short at the end of the file
+	if (result.size && handle.ReadAt(result.data.get(), result.size, 0) != result.size) {
+		throw InvalidInputError("Avro file \"" + path + "\" ended before its reported size");
 	}
 	return result;
 }

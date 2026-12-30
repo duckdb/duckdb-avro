@@ -34,8 +34,14 @@ AvroLogicalType AvroLogicalTypeToLogicalType(avro_schema_t avro_schema) {
 	if (logical_type == "date") {
 		result.id = LogicalTypeId::DATE;
 	} else if (logical_type == "decimal") {
+		auto precision = avro_schema_precision(avro_schema);
+		if (precision > static_cast<int32_t>(MAX_DECIMAL_WIDTH)) {
+			throw NotImplementedError("Avro reader does not support DECIMAL types wider than " +
+			                          std::to_string(MAX_DECIMAL_WIDTH) + " digits, got precision " +
+			                          std::to_string(precision));
+		}
 		result.id = LogicalTypeId::DECIMAL;
-		result.width = static_cast<uint8_t>(avro_schema_precision(avro_schema));
+		result.width = static_cast<uint8_t>(precision);
 		result.scale = static_cast<uint8_t>(avro_schema_scale(avro_schema));
 	} else if (logical_type == "time-micros" || logical_type == "time-millis") {
 		result.id = LogicalTypeId::TIME;
