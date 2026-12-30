@@ -1,6 +1,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/virtual_file_system.hpp"
 
 #include <avro.h>
 #include <avro/allocation.h>
@@ -53,10 +54,10 @@ struct Faults {
 	int writes = 0;
 };
 
-class FaultFileSystem : public FileSystem {
+class FaultFileSystem : public BaseFileSystem {
 public:
 	struct Handle : FileHandle {
-		Handle(FileSystem &fs, const string &path, FileOpenFlags flags) : FileHandle(fs, path, flags) {
+		Handle(BaseFileSystem &fs, const string &path, FileOpenFlags flags) : FileHandle(fs, path, flags) {
 		}
 		void Close() override {
 		}
@@ -76,19 +77,19 @@ public:
 	string PathSeparator(const string &) override {
 		return "/";
 	}
-	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags, optional_ptr<FileOpener>) override {
+	unique_ptr<FileHandle> OpenFile(Context &context, const string &path, FileOpenFlags flags) override {
 		// Binding has already finished. The next Avro allocations create the
 		// memory writers, file writer and codec, in that order.
 		fail_allocation = faults.fail_create_allocation;
 		return make_uniq<Handle>(*this, path, flags);
 	}
-	bool FileExists(const string &, optional_ptr<FileOpener>) override {
+	bool FileExists(Context &context, const string &) override {
 		return false;
 	}
-	bool DirectoryExists(const string &, optional_ptr<FileOpener>) override {
+	bool DirectoryExists(Context &context, const string &) override {
 		return false;
 	}
-	bool IsPipe(const string &, optional_ptr<FileOpener>) override {
+	bool IsPipe(Context &context, const string &) override {
 		return false;
 	}
 	void Write(FileHandle &, void *, int64_t, idx_t) override {
@@ -102,7 +103,7 @@ public:
 	}
 	void AbortFileWrite(FileHandle &) override {
 	}
-	void RemoveFile(const string &, optional_ptr<FileOpener>) override {
+	void RemoveFile(Context &context, const string &) override {
 	}
 
 private:
@@ -127,7 +128,7 @@ void TestCopy(const std::string &codec, Faults faults, const std::string &expect
 		Connection con(db);
 		Require(!con.Query("LOAD avro")->HasError(), "Could not load avro");
 		Require(!con.Query("SET threads=1")->HasError(), "Could not set threads");
-		FileSystem::GetFileSystem(*con.context).RegisterSubSystem(make_uniq<FaultFileSystem>(faults));
+		VirtualFileSystem::Get(*con.context).RegisterSubSystem(make_uniq<FaultFileSystem>(faults));
 		for (int attempt = 0; attempt < 3; attempt++) {
 			faults.writes = 0;
 			auto result = con.Query("COPY (SELECT 42 a) TO 'avrofault://test.avro' "

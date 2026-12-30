@@ -21,6 +21,9 @@ namespace duckdb {
 
 namespace avro {
 
+//! The widest DECIMAL the reader and writer handle, DuckDB stores wider ones as BIGNUM
+constexpr uint32_t MAX_DECIMAL_WIDTH = 38;
+
 //! An Avro schema node, together with the DuckDB type id it is read as
 struct AvroType {
 public:

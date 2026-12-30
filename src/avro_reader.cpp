@@ -870,9 +870,9 @@ void AvroScanBind(cxx::TableFunction::BindInput &input) {
 	//! the file is a path, or a file struct that also holds the options to open it with - e.g. its size, as globbing a
 	//! remote store reported it
 	auto file_arg = input.GetConstantArgument(0);
-	auto open_options = context.GetFileSystem().CreateOpenOptions();
-	open_options.SetValues(file_arg);
-	auto file = std::make_unique<AvroFile>(context, cxx::GetFilePath(file_arg), std::move(open_options));
+	auto file_metadata = cxx::FileMetadata::Create();
+	file_metadata.SetValues(file_arg);
+	auto file = std::make_unique<AvroFile>(context, cxx::GetFilePath(file_arg), file_metadata);
 
 	for (auto &column : file->columns) {
 		input.AddResultColumn(column.name, column.type);
@@ -929,8 +929,8 @@ void AvroScanExec(cxx::TableFunction::ExecInput &input) {
 
 } // namespace
 
-AvroFile::AvroFile(cxx::Context &context, const std::string &path, cxx::FileOpenOptions open_options)
-    : buffer(AvroFileBuffer::Read(context, path, std::move(open_options))) {
+AvroFile::AvroFile(cxx::Context &context, const std::string &path, const cxx::FileMetadata &file_metadata)
+    : buffer(AvroFileBuffer::Read(context, path, file_metadata)) {
 	avro_file_reader_t file_reader;
 	if (avro_file_reader_memory(buffer.data.get(), static_cast<int64_t>(buffer.size), &file_reader)) {
 		throw AvroError();

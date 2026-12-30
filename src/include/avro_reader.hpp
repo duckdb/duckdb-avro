@@ -32,7 +32,7 @@ struct ValueInterfaceDeleter {
 //! An Avro object container file, read into memory
 class AvroFile {
 public:
-	AvroFile(cxx::Context &context, const std::string &path, cxx::FileOpenOptions open_options);
+	AvroFile(cxx::Context &context, const std::string &path, const cxx::FileMetadata &file_metadata);
 
 public:
 	idx_t NumBlocks() const {
