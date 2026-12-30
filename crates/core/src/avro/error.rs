@@ -30,3 +30,15 @@ impl fmt::Display for AvroError {
 impl std::error::Error for AvroError {}
 
 pub type Result<T> = std::result::Result<T, AvroError>;
+
+/// Prepends a prefix to the message of an error result.
+pub trait PrefixError {
+    fn prefixed(self, prefix: &str) -> Self;
+}
+
+impl<T> PrefixError for Result<T> {
+    #[inline]
+    fn prefixed(self, prefix: &str) -> Self {
+        self.map_err(|error| error.prefixed(prefix))
+    }
+}

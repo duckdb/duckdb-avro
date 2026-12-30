@@ -1,8 +1,8 @@
 # Benchmarks
 
 `benchmark/run.py` times builds of the extension against each other with [hyperfine](https://github.com/sharkdp/hyperfine).
-Every build is loaded into the same DuckDB CLI, which must be the DuckDB version the builds target (`v2.0.1`), so the
-builds differ in nothing but the extension. The first build is the baseline the others are compared to.
+Every build is loaded into the same DuckDB CLI, which must be built from the DuckDB source tree the builds target
+(`DUCKDB_SOURCE`), so the builds differ in nothing but the extension. The first build is the baseline the others are compared to.
 
 ```shell
 # the C++ implementation the Rust rewrite replaced, as the baseline

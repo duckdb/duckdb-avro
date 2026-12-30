@@ -1,4 +1,4 @@
-use super::error::{AvroError, Result};
+use super::error::{AvroError, PrefixError, Result};
 
 const MAX_VARINT_BYTES: usize = 10;
 
@@ -90,9 +90,7 @@ impl<'a> Decoder<'a> {
 
     /// Reads a long length followed by that many bytes (also used for strings).
     pub fn read_bytes(&mut self) -> Result<&'a [u8]> {
-        let len = self
-            .read_long()
-            .map_err(|e| e.prefixed("Cannot read bytes length: "))?;
+        let len = self.read_long().prefixed("Cannot read bytes length: ")?;
         let len = usize::try_from(len).map_err(|_| AvroError::new("Invalid bytes value length"))?;
         self.read_fixed(len)
     }
@@ -104,6 +102,7 @@ impl<'a> Decoder<'a> {
                 "Cannot read {size} bytes from memory buffer"
             )));
         }
+
         let bytes = &self.data[self.pos..self.pos + size];
         self.pos += size;
         Ok(bytes)
@@ -120,43 +119,48 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// Appends a zigzag-encoded variable-length long.
-pub fn write_long(out: &mut Vec<u8>, value: i64) {
-    let mut n = ((value << 1) ^ (value >> 63)) as u64;
-    while n & !0x7F != 0 {
-        out.push((n as u8 & 0x7F) | 0x80);
-        n >>= 7;
+/// Appends the Avro binary encoding of values to a byte buffer.
+pub trait AvroWrite {
+    /// Appends a zigzag-encoded variable-length long.
+    fn write_long(&mut self, value: i64);
+    fn write_int(&mut self, value: i32);
+    fn write_boolean(&mut self, value: bool);
+    fn write_float(&mut self, value: f32);
+    fn write_double(&mut self, value: f64);
+    /// Appends a long length followed by the bytes (also used for strings).
+    fn write_bytes(&mut self, value: &[u8]);
+}
+
+impl AvroWrite for Vec<u8> {
+    fn write_long(&mut self, value: i64) {
+        let mut n = ((value << 1) ^ (value >> 63)) as u64;
+        while n & !0x7F != 0 {
+            self.push((n as u8 & 0x7F) | 0x80);
+            n >>= 7;
+        }
+        self.push(n as u8);
     }
-    out.push(n as u8);
-}
 
-pub fn write_int(out: &mut Vec<u8>, value: i32) {
-    write_long(out, i64::from(value));
-}
+    fn write_int(&mut self, value: i32) {
+        self.write_long(i64::from(value));
+    }
 
-pub fn write_boolean(out: &mut Vec<u8>, value: bool) {
-    out.push(u8::from(value));
-}
+    fn write_boolean(&mut self, value: bool) {
+        self.push(u8::from(value));
+    }
 
-pub fn write_float(out: &mut Vec<u8>, value: f32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
+    fn write_float(&mut self, value: f32) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
 
-pub fn write_double(out: &mut Vec<u8>, value: f64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
+    fn write_double(&mut self, value: f64) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
 
-/// Appends a long length followed by the bytes (also used for strings).
-pub fn write_bytes(out: &mut Vec<u8>, value: &[u8]) {
-    write_long(out, value.len() as i64);
-    out.extend_from_slice(value);
-}
-
-/// The number of bytes `write_long` emits for `value`.
-pub fn long_size(value: i64) -> usize {
-    let n = ((value << 1) ^ (value >> 63)) as u64;
-    let bits = 64 - n.leading_zeros() as usize;
-    bits.div_ceil(7).max(1)
+    fn write_bytes(&mut self, value: &[u8]) {
+        self.write_long(value.len() as i64);
+        self.extend_from_slice(value);
+    }
 }
 
 #[cfg(test)]
@@ -165,7 +169,7 @@ mod tests {
 
     fn encoded(value: i64) -> Vec<u8> {
         let mut out = Vec::new();
-        write_long(&mut out, value);
+        out.write_long(value);
         out
     }
 
@@ -204,7 +208,6 @@ mod tests {
         ];
         for value in values {
             let bytes = encoded(value);
-            assert_eq!(long_size(value), bytes.len(), "{value}");
             let mut decoder = Decoder::new(&bytes);
             assert_eq!(decoder.read_long().unwrap(), value);
             assert!(decoder.is_empty());
@@ -229,8 +232,8 @@ mod tests {
     #[test]
     fn int_range() {
         let mut out = Vec::new();
-        write_int(&mut out, i32::MIN);
-        write_long(&mut out, i64::from(i32::MAX) + 1);
+        out.write_int(i32::MIN);
+        out.write_long(i64::from(i32::MAX) + 1);
         let mut decoder = Decoder::new(&out);
         assert_eq!(decoder.read_int().unwrap(), i32::MIN);
         assert_eq!(
@@ -242,12 +245,12 @@ mod tests {
     #[test]
     fn primitives_round_trip() {
         let mut out = Vec::new();
-        write_boolean(&mut out, true);
-        write_boolean(&mut out, false);
-        write_float(&mut out, 1.5);
-        write_double(&mut out, -2.25);
-        write_bytes(&mut out, b"hello");
-        write_bytes(&mut out, b"");
+        out.write_boolean(true);
+        out.write_boolean(false);
+        out.write_float(1.5);
+        out.write_double(-2.25);
+        out.write_bytes(b"hello");
+        out.write_bytes(b"");
         out.extend_from_slice(b"fix");
         let mut decoder = Decoder::new(&out);
         assert!(decoder.read_boolean().unwrap());

@@ -1,5 +1,7 @@
 name: Rust checks
 
+# Builds the extension against the DuckDB source tree it targets (DUCKDB_COMMIT), and runs the Rust checks and the SQL
+# tests.
 on:
   pull_request:
   workflow_dispatch:
@@ -12,6 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Keep in step with the DuckDB the duckdb-neo dependency is built against. The full hash: checkout takes a short one
+  # for a branch or tag name
+  DUCKDB_COMMIT: 17c33f61e20eafb5e8fc35e5475a6e25385e6394
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUSTC_WRAPPER: sccache
@@ -21,18 +26,45 @@ jobs:
   checks:
     name: Rust checks
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          submodules: 'true'
+
+      - name: Checkout DuckDB
+        uses: actions/checkout@v7
+        with:
+          repository: duckdb/duckdb
+          ref: ${{ env.DUCKDB_COMMIT }}
+          path: duckdb
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        # Pinned: rustfmt and clippy change their output between releases
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.0
           components: clippy, rustfmt
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Install ninja and libclang
+        run: sudo apt-get update -y -qq && sudo apt-get install -y -qq ninja-build libclang-dev
+
+      - name: Build DuckDB
+        run: GEN=ninja CORE_EXTENSIONS='icu;json' make -C duckdb reldebug
+
+      - name: Point duckdb-neo at the DuckDB build
+        run: |
+          echo "DUCKDB_INCLUDE_DIR=$PWD/duckdb/src/include" >> "$GITHUB_ENV"
+          echo "DUCKDB_LIB_DIR=$PWD/duckdb/build/reldebug/src" >> "$GITHUB_ENV"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -45,3 +77,6 @@ jobs:
 
       - name: Test
         run: cargo test -p avro_core --locked
+
+      - name: SQL tests
+        run: make configure test_release DUCKDB_SOURCE=duckdb

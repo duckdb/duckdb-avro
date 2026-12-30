@@ -1,31 +1,12 @@
 //! `COPY ... TO (FORMAT AVRO)`: the layout of the written files, their schema and RETURN_STATS.
 
-use std::path::PathBuf;
+mod common;
 
-use avro_core::avro::binary::{write_bytes, write_double, write_float, write_int, write_long};
+use avro_core::avro::binary::AvroWrite;
 use avro_core::avro::codec::Codec;
 use avro_core::avro::container::FileInfo;
-use duckdb_neo::{
-    Parameters, Result,
-    connection::Connection,
-    environment::{Environment, StorageLocation},
-    vector::Unknown,
-};
-
-fn connect() -> Result<Connection> {
-    let conn = Environment::new()?
-        .open(StorageLocation::InMemory)?
-        .connect()?;
-    avro_core::copy::copy_function().register(&conn)?;
-    Ok(conn)
-}
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("avro_copy_files_{}_{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use common::{connect, test_dir};
+use duckdb_neo::{Parameters, Result, connection::Connection, vector::Unknown};
 
 fn path(dir: &std::path::Path, file: &str) -> String {
     dir.join(file).to_str().unwrap().to_owned()
@@ -35,12 +16,13 @@ fn rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>> {
     let mut result = conn.query(sql, Parameters::None)?;
     let mut rows = Vec::new();
     while let Some(chunk) = result.next_chunk()? {
+        let vectors = (0..chunk.col_count())
+            .map(|column| chunk.get_vector_at::<Unknown>(column))
+            .collect::<Result<Vec<_>>>()?;
         for row in 0..chunk.row_count()? {
             let mut values = Vec::new();
-            for column in 0..chunk.col_count() {
-                let value = chunk
-                    .get_vector_at::<Unknown>(column)?
-                    .get_value_slow(row)?;
+            for vector in &vectors {
+                let value = vector.get_value_slow(row)?;
                 values.push(if value.is_null()? {
                     "NULL".to_owned()
                 } else {
@@ -195,6 +177,16 @@ fn schema_names_records_after_field_ids() -> Result<()> {
             "FIELD_IDS {'field1': {'__duckdb_field_id': 301, '__duckdb_nullable': false}, 'field2': 303}, ROOT_NAME 'test'",
             r#"{"type":"record","name":"test","fields":[{"name":"field1","type":{"type":"int"},"field-id":301},{"name":"field2","type":["null",{"type":"int"}],"field-id":303},{"name":"field3","type":["null",{"type":"int"}]}]}"#,
         ),
+        (
+            "SELECT 1 field1, MAP {'k': 'v'} field2",
+            "FIELD_IDS {'field1': {'__duckdb_nullable': false}, 'field2': {'key': {'__duckdb_nullable': false}, 'value': {'__duckdb_nullable': false}, '__duckdb_nullable': false}}, ROOT_NAME 'test'",
+            r#"{"type":"record","name":"test","fields":[{"name":"field1","type":{"type":"int"}},{"name":"field2","type":{"type":"array","logicalType": "map","items":{"type":"record","name":"record0","fields":[{"name":"key","type":{"type":"string"}},{"name":"value","type":{"type":"string"}}]}}}]}"#,
+        ),
+        (
+            "SELECT {'i': 128} field1, [{'i': 128}] field2",
+            "FIELD_IDS {'field1': {'i': 43}, 'field2': {'list': {'i': 44, '__duckdb_nullable': false}}}, ROOT_NAME 'test'",
+            r#"{"type":"record","name":"test","fields":[{"name":"field1","type":["null",{"type":"record","name":"field1","fields":[{"name":"i","type":["null",{"type":"int"}],"field-id":43}]}]},{"name":"field2","type":["null",{"type":"array","items":{"type":"record","name":"record0","fields":[{"name":"i","type":["null",{"type":"int"}],"field-id":44}]}}]}]}"#,
+        ),
     ];
     for (index, (query, options, expected)) in cases.into_iter().enumerate() {
         let target = copy_to(&conn, &dir, &format!("{index}.avro"), query, options)?;
@@ -251,6 +243,7 @@ fn null_type_is_never_wrapped_in_a_union() -> Result<()> {
         assert_eq!(fields[3]["type"][1]["items"], "null");
         assert_eq!(fields[4]["type"][1]["items"]["fields"][1]["type"], "null");
     }
+
     let schema: serde_json::Value = serde_json::from_str(&schema_json(&with_ids)).unwrap();
     assert_eq!(schema["fields"][2]["type"][1]["name"], "r102");
     assert_eq!(
@@ -261,27 +254,27 @@ fn null_type_is_never_wrapped_in_a_union() -> Result<()> {
     let expected = bytes(|out| {
         // id 1, u, s {u, v 42}, a [NULL, NULL], m {a: NULL}
         out.extend([PRESENT]);
-        write_int(out, 1);
+        out.write_int(1);
         out.extend([PRESENT, PRESENT]);
-        write_int(out, 42);
+        out.write_int(42);
         out.extend([PRESENT]);
-        write_long(out, 2);
-        write_long(out, 0);
+        out.write_long(2);
+        out.write_long(0);
         out.extend([PRESENT]);
-        write_long(out, 1);
+        out.write_long(1);
         out.extend([PRESENT]);
-        write_bytes(out, b"a");
-        write_long(out, 0);
+        out.write_bytes(b"a");
+        out.write_long(0);
         // id 2, u, s NULL, a [], m {}
         out.extend([PRESENT]);
-        write_int(out, 2);
+        out.write_int(2);
         out.extend([NULL, PRESENT]);
-        write_long(out, 0);
+        out.write_long(0);
         out.extend([PRESENT]);
-        write_long(out, 0);
+        out.write_long(0);
         // id 3, u, s {u, v NULL}, a NULL, m NULL
         out.extend([PRESENT]);
-        write_int(out, 3);
+        out.write_int(3);
         out.extend([PRESENT, NULL, NULL, NULL]);
     });
     assert_eq!(data(&plain), expected);
@@ -410,23 +403,23 @@ fn values_of_every_type() -> Result<()> {
     )?;
     let expected = bytes(|out| {
         out.push(PRESENT);
-        write_bytes(out, b"abc");
+        out.write_bytes(b"abc");
         out.push(PRESENT);
-        write_bytes(out, &[1, 2]);
+        out.write_bytes(&[1, 2]);
         out.push(PRESENT);
-        write_int(out, i32::MAX);
+        out.write_int(i32::MAX);
         out.push(PRESENT);
-        write_long(out, i64::MAX);
+        out.write_long(i64::MAX);
         out.push(PRESENT);
-        write_float(out, 1.5);
+        out.write_float(1.5);
         out.push(PRESENT);
-        write_double(out, 2.5);
+        out.write_double(2.5);
         out.extend([PRESENT, 1]);
         out.push(PRESENT);
-        write_int(out, 1);
+        out.write_int(1);
         for stored_value in [1_000_000, 1_000_000, 1_000, 1, 1_000_000, 2] {
             out.push(PRESENT);
-            write_long(out, stored_value);
+            out.write_long(stored_value);
         }
         out.push(PRESENT);
         out.extend([
@@ -440,22 +433,22 @@ fn values_of_every_type() -> Result<()> {
         out.push(PRESENT);
         out.extend(&(-10_000_000_003_i128).to_be_bytes()[7..]);
         out.push(PRESENT);
-        write_long(out, 2);
+        out.write_long(2);
         out.push(PRESENT);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(NULL);
-        write_long(out, 0);
+        out.write_long(0);
         out.push(PRESENT);
-        write_long(out, 0);
+        out.write_long(0);
         out.push(PRESENT);
-        write_long(out, 1);
+        out.write_long(1);
         out.push(PRESENT);
-        write_bytes(out, b"k");
+        out.write_bytes(b"k");
         out.push(PRESENT);
-        write_int(out, 7);
-        write_long(out, 0);
+        out.write_int(7);
+        out.write_long(0);
         out.extend([PRESENT, PRESENT]);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(NULL);
         out.push(NULL);
     });
@@ -477,11 +470,11 @@ fn required_fields_have_no_union_branch() -> Result<()> {
          'field3': {'__duckdb_field_id': 4, '__duckdb_nullable': false, 'list': {'__duckdb_field_id': 5, '__duckdb_nullable': false}}}",
     )?;
     let expected = bytes(|out| {
-        write_int(out, 1);
-        write_int(out, 1);
-        write_long(out, 1);
-        write_int(out, 1);
-        write_long(out, 0);
+        out.write_int(1);
+        out.write_int(1);
+        out.write_long(1);
+        out.write_int(1);
+        out.write_long(0);
     });
     assert_eq!(data(&target), expected);
     Ok(())
@@ -506,7 +499,7 @@ fn timestamp_ms_is_written_as_millis() -> Result<()> {
     let expected = bytes(|out| {
         for millis in [-1, 1_705_322_096_789, i64::MAX, -i64::MAX] {
             out.push(PRESENT);
-            write_long(out, millis);
+            out.write_long(millis);
         }
     });
     assert_eq!(data(&target), expected);
@@ -514,13 +507,11 @@ fn timestamp_ms_is_written_as_millis() -> Result<()> {
 }
 
 fn record_names(schema: &str) -> Vec<String> {
-    let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
-    let mut names = Vec::new();
-    collect_record_names(&schema, &mut names);
-    names
+    json_record_names(&serde_json::from_str(schema).unwrap())
 }
 
-fn collect_record_names(json: &serde_json::Value, names: &mut Vec<String>) {
+fn json_record_names(json: &serde_json::Value) -> Vec<String> {
+    let mut names = Vec::new();
     match json {
         serde_json::Value::Object(object) => {
             if let (Some(kind), Some(name)) = (object.get("type"), object.get("name"))
@@ -530,17 +521,18 @@ fn collect_record_names(json: &serde_json::Value, names: &mut Vec<String>) {
             }
             for key in ["type", "fields", "items"] {
                 if let Some(child) = object.get(key) {
-                    collect_record_names(child, names);
+                    names.extend(json_record_names(child));
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_record_names(item, names);
+                names.extend(json_record_names(item));
             }
         }
         _ => {}
     }
+    names
 }
 
 #[test]
@@ -674,14 +666,14 @@ fn union_values_are_branch_indices() -> Result<()> {
         "",
     )?;
     let expected = bytes(|out| {
-        write_long(out, 1);
-        write_int(out, 7);
-        write_long(out, 2);
-        write_bytes(out, b"x");
-        write_long(out, 3);
+        out.write_long(1);
+        out.write_int(7);
+        out.write_long(2);
+        out.write_bytes(b"x");
+        out.write_long(3);
         out.push(PRESENT);
-        write_int(out, 3);
-        write_long(out, 0);
+        out.write_int(3);
+        out.write_long(0);
     });
     assert_eq!(data(&nullable), expected);
 
@@ -693,13 +685,13 @@ fn union_values_are_branch_indices() -> Result<()> {
         "FIELD_IDS {'u': {'__duckdb_field_id': 1, '__duckdb_nullable': false}}",
     )?;
     let expected = bytes(|out| {
-        write_long(out, 0);
-        write_int(out, 7);
-        write_long(out, 1);
-        write_bytes(out, b"x");
-        write_long(out, 2);
+        out.write_long(0);
+        out.write_int(7);
+        out.write_long(1);
+        out.write_bytes(b"x");
+        out.write_long(2);
         out.push(PRESENT);
-        write_int(out, 3);
+        out.write_int(3);
     });
     assert_eq!(data(&required), expected);
     Ok(())
@@ -736,7 +728,7 @@ fn enum_values_are_symbol_indices() -> Result<()> {
                 match index {
                     Some(index) => {
                         out.push(PRESENT);
-                        write_long(out, index);
+                        out.write_long(index);
                     }
                     None => out.push(NULL),
                 }
@@ -761,34 +753,34 @@ fn constant_and_repeated_vectors() -> Result<()> {
     )?;
     let row = bytes(|out| {
         out.extend([PRESENT, PRESENT]);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(PRESENT);
-        write_bytes(out, b"x");
+        out.write_bytes(b"x");
         out.push(PRESENT);
-        write_long(out, 2);
+        out.write_long(2);
         out.push(PRESENT);
-        write_int(out, 1);
+        out.write_int(1);
         out.push(PRESENT);
-        write_int(out, 2);
-        write_long(out, 0);
+        out.write_int(2);
+        out.write_long(0);
         out.push(PRESENT);
-        write_long(out, 1);
+        out.write_long(1);
         out.push(PRESENT);
-        write_bytes(out, b"k");
+        out.write_bytes(b"k");
         out.push(PRESENT);
-        write_long(out, 1);
+        out.write_long(1);
         out.push(PRESENT);
-        write_int(out, 3);
-        write_long(out, 0);
-        write_long(out, 0);
+        out.write_int(3);
+        out.write_long(0);
+        out.write_long(0);
         out.push(PRESENT);
-        write_bytes(out, b"v");
+        out.write_bytes(b"v");
         out.push(PRESENT);
-        write_int(out, 5);
+        out.write_int(5);
         out.push(PRESENT);
-        write_long(out, 1);
-        write_long(out, 2);
-        write_bytes(out, b"y");
+        out.write_long(1);
+        out.write_long(2);
+        out.write_bytes(b"y");
     });
     assert_eq!(data(&target), row.repeat(3));
     Ok(())
@@ -879,7 +871,7 @@ fn every_row_is_kept_across_block_boundaries() -> Result<()> {
         );
         let row = bytes(|out| {
             out.push(PRESENT);
-            write_bytes(out, "x".repeat(length).as_bytes());
+            out.write_bytes("x".repeat(length).as_bytes());
         });
         let all = file_blocks
             .into_iter()
@@ -887,6 +879,7 @@ fn every_row_is_kept_across_block_boundaries() -> Result<()> {
             .collect::<Vec<_>>();
         assert_eq!(all, row.repeat(8192));
     }
+
     let partitioned = dir.join("partitioned");
     copy(
         &conn,
@@ -916,6 +909,7 @@ fn every_row_is_kept_across_block_boundaries() -> Result<()> {
 fn every_chunk_is_one_block() -> Result<()> {
     let conn = connect()?;
     let dir = test_dir("block_sizes");
+
     for (file, query, expected) in [
         (
             "small_rows.avro",

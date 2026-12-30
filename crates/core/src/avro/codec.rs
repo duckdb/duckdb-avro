@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::str::FromStr;
 
 use super::error::{AvroError, Result};
 
@@ -8,8 +9,8 @@ const BZIP2_LEVEL: u32 = 9;
 const DEFLATE_LEVEL: u32 = 6;
 const INITIAL_OUTPUT_SIZE: usize = 16 * 1024;
 
-/// The largest size a block may decompress to: the largest block Avro's Java implementation can hold.
-pub const MAX_BLOCK_SIZE: usize = i32::MAX as usize;
+// The largest size a block may decompress to: the largest block Avro's Java implementation can hold.
+const MAX_BLOCK_SIZE: usize = i32::MAX as usize;
 
 /// A block compression codec of an object container file (`avro.codec`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,9 +24,11 @@ pub enum Codec {
     Xz,
 }
 
-impl Codec {
+impl FromStr for Codec {
+    type Err = AvroError;
+
     /// The codec of an `avro.codec` name, case insensitively; `"Unknown codec <name>"` for others.
-    pub fn from_name(name: &str) -> Result<Codec> {
+    fn from_str(name: &str) -> Result<Codec> {
         match name.to_ascii_lowercase().as_str() {
             "null" => Ok(Codec::Null),
             "deflate" => Ok(Codec::Deflate),
@@ -37,7 +40,9 @@ impl Codec {
             _ => Err(AvroError::new(format!("Unknown codec {name}"))),
         }
     }
+}
 
+impl Codec {
     pub fn name(self) -> &'static str {
         match self {
             Codec::Null => "null",
@@ -140,6 +145,7 @@ fn decode_deflate(data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
         if out.len() == out.capacity() {
             out.reserve_exact(out.capacity().min(max_len - out.len()));
         }
+
         let consumed = inflater.total_in() as usize;
         let produced = out.len();
         let status = inflater
@@ -235,6 +241,15 @@ fn decode_zstandard(mut data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<
     let zstd_error = |e: &dyn std::fmt::Display| {
         AvroError::new(format!("Error uncompressing block with zstandard: {e}"))
     };
+    let collect = |decoder: &mut FrameDecoder, out: &mut Vec<u8>| -> Result<()> {
+        decoder
+            .collect_to_writer(&mut *out)
+            .map_err(|e| zstd_error(&e))?;
+        if out.len() > limit {
+            return Err(too_large(limit));
+        }
+        Ok(())
+    };
     let mut decoder = FrameDecoder::new();
     while !data.is_empty() {
         match decoder.reset(&mut data) {
@@ -254,22 +269,12 @@ fn decode_zstandard(mut data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<
             let finished = decoder
                 .decode_blocks(&mut data, BlockDecodingStrategy::UptoBytes(1 << 20))
                 .map_err(|e| zstd_error(&e))?;
-            decoder
-                .collect_to_writer(&mut *out)
-                .map_err(|e| zstd_error(&e))?;
-            if out.len() > limit {
-                return Err(too_large(limit));
-            }
+            collect(&mut decoder, out)?;
             if finished {
                 break;
             }
         }
-        decoder
-            .collect_to_writer(&mut *out)
-            .map_err(|e| zstd_error(&e))?;
-        if out.len() > limit {
-            return Err(too_large(limit));
-        }
+        collect(&mut decoder, out)?;
         if let Some(expected) = decoder.get_checksum_from_data()
             && decoder.get_calculated_checksum() != Some(expected)
         {
@@ -348,16 +353,16 @@ mod tests {
     #[test]
     fn names() {
         for codec in ALL {
-            assert_eq!(Codec::from_name(codec.name()).unwrap(), codec);
+            assert_eq!(codec.name().parse::<Codec>().unwrap(), codec);
         }
-        assert_eq!(Codec::from_name("Deflate").unwrap(), Codec::Deflate);
-        assert_eq!(Codec::from_name("XZ").unwrap(), Codec::Xz);
+        assert_eq!("Deflate".parse::<Codec>().unwrap(), Codec::Deflate);
+        assert_eq!("XZ".parse::<Codec>().unwrap(), Codec::Xz);
         assert_eq!(
-            Codec::from_name(" deflate").unwrap_err().message,
+            " deflate".parse::<Codec>().unwrap_err().message,
             "Unknown codec  deflate"
         );
         assert_eq!(
-            Codec::from_name("brotli").unwrap_err().message,
+            "brotli".parse::<Codec>().unwrap_err().message,
             "Unknown codec brotli"
         );
     }

@@ -10,7 +10,7 @@ use duckdb_neo::{
     logical_type::{LogicalType, LogicalTypeID},
 };
 
-use crate::avro::schema::{Node, NodeId, Schema};
+use crate::avro::schema::{Field, Node, NodeId, Schema};
 use crate::error::{internal, invalid_configuration, invalid_input};
 
 /// The kind of an Avro schema node.
@@ -48,6 +48,48 @@ pub enum Conversion {
     Duration,
 }
 
+/// The integer DuckDB stores the values of a DECIMAL in, which its width picks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DecimalStorage {
+    Short,
+    Word,
+    Long,
+    Huge,
+}
+
+impl DecimalStorage {
+    /// `None` for widths beyond the widest DECIMAL.
+    pub(crate) fn for_width(width: u32) -> Option<Self> {
+        match width {
+            0..=4 => Some(Self::Short),
+            5..=9 => Some(Self::Word),
+            10..=18 => Some(Self::Long),
+            19..=38 => Some(Self::Huge),
+            _ => None,
+        }
+    }
+}
+
+/// The integer DuckDB stores the dictionary indices of an ENUM in, which its symbol count picks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EnumIndexWidth {
+    U8,
+    U16,
+    U32,
+}
+
+impl EnumIndexWidth {
+    pub(crate) fn for_symbol_count(count: usize) -> Self {
+        if count <= usize::from(u8::MAX) {
+            Self::U8
+        } else if count <= usize::from(u16::MAX) {
+            Self::U16
+        } else {
+            Self::U32
+        }
+    }
+}
+
 /// An Avro schema node, together with the DuckDB type it is read as.
 #[derive(Debug, Clone)]
 pub struct AvroType {
@@ -83,6 +125,19 @@ impl AvroType {
         }
     }
 
+    fn with_conversion(kind: AvroKind, type_id: LogicalTypeID, conversion: Conversion) -> Self {
+        let mut result = AvroType::new(kind, type_id);
+        result.conversion = conversion;
+        result
+    }
+
+    fn decimal(kind: AvroKind, precision: u8, scale: u8) -> Self {
+        let mut result = AvroType::new(kind, LogicalTypeID::Decimal);
+        result.decimal_width = precision;
+        result.decimal_scale = scale;
+        result
+    }
+
     /// The number of union branches that are not NULL.
     pub fn non_null_member_count(&self) -> usize {
         self.union_members.iter().flatten().count()
@@ -113,15 +168,11 @@ impl AvroColumn {
             field_id: None,
         }
     }
-
-    fn type_id(&self) -> Result<LogicalTypeID> {
-        self.logical_type.id()
-    }
 }
 
 const MAX_DECIMAL_PRECISION: i64 = 38;
 
-enum Annotation {
+enum LogicalKind {
     Date,
     TimeMillis,
     TimeMicros,
@@ -136,115 +187,87 @@ enum Annotation {
     Duration,
 }
 
-fn logical_type_of(node: &Node) -> Option<(&str, Option<i64>, Option<i64>)> {
-    match node {
-        Node::Boolean {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Int {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Long {
-            logical_type,
-            precision,
-            scale,
-            ..
-        }
-        | Node::Float {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Double {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Bytes {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::String {
-            logical_type,
-            precision,
-            scale,
-        }
-        | Node::Fixed {
-            logical_type,
-            precision,
-            scale,
-            ..
-        } => Some((logical_type.as_deref()?, *precision, *scale)),
-        _ => None,
+impl LogicalKind {
+    fn of(node: &Node) -> Option<LogicalKind> {
+        // Unknown logical types and invalid decimals are ignored, as the specification asks: the underlying
+        // type is read.
+        let utc = matches!(
+            node,
+            Node::Long {
+                adjust_to_utc: Some(true),
+                ..
+            }
+        );
+        let annotation = node.annotation()?;
+        Some(match annotation.logical_type.as_deref()? {
+            "date" => LogicalKind::Date,
+            "decimal" => {
+                let precision = annotation.precision?;
+                let scale = annotation.scale.unwrap_or(0);
+                if !(1..=MAX_DECIMAL_PRECISION).contains(&precision)
+                    || !(0..=precision).contains(&scale)
+                {
+                    return None;
+                }
+                LogicalKind::Decimal {
+                    precision: precision as u8,
+                    scale: scale as u8,
+                }
+            }
+            "time-millis" => LogicalKind::TimeMillis,
+            "time-micros" => LogicalKind::TimeMicros,
+            "timestamp-millis" => LogicalKind::TimestampMillis { utc },
+            "timestamp-micros" => LogicalKind::TimestampMicros { utc },
+            "timestamp-nanos" => LogicalKind::TimestampNanos { utc },
+            "local-timestamp-millis" => LogicalKind::LocalTimestampMillis,
+            "local-timestamp-micros" => LogicalKind::LocalTimestampMicros,
+            "local-timestamp-nanos" => LogicalKind::LocalTimestampNanos,
+            "uuid" => LogicalKind::Uuid,
+            "duration" => LogicalKind::Duration,
+            _ => return None,
+        })
     }
-}
-
-fn annotation(node: &Node) -> Option<Annotation> {
-    // Unknown logical types and invalid decimals are ignored, as the specification asks: the underlying type is read
-    let utc = matches!(
-        node,
-        Node::Long {
-            adjust_to_utc: Some(true),
-            ..
-        }
-    );
-    let (logical_type, precision, scale) = logical_type_of(node)?;
-    Some(match logical_type {
-        "date" => Annotation::Date,
-        "decimal" => {
-            let precision = precision?;
-            let scale = scale.unwrap_or(0);
-            if !(1..=MAX_DECIMAL_PRECISION).contains(&precision)
-                || !(0..=precision).contains(&scale)
-            {
-                return None;
-            }
-            Annotation::Decimal {
-                precision: precision as u8,
-                scale: scale as u8,
-            }
-        }
-        "time-millis" => Annotation::TimeMillis,
-        "time-micros" => Annotation::TimeMicros,
-        "timestamp-millis" => Annotation::TimestampMillis { utc },
-        "timestamp-micros" => Annotation::TimestampMicros { utc },
-        "timestamp-nanos" => Annotation::TimestampNanos { utc },
-        "local-timestamp-millis" => Annotation::LocalTimestampMillis,
-        "local-timestamp-micros" => Annotation::LocalTimestampMicros,
-        "local-timestamp-nanos" => Annotation::LocalTimestampNanos,
-        "uuid" => Annotation::Uuid,
-        "duration" => Annotation::Duration,
-        _ => return None,
-    })
 }
 
 fn unsupported_annotation(node: &Node, type_name: &str) -> duckdb_neo::Error {
     invalid_input(format!(
         "Avro logical type '{}' is not supported on Avro type '{type_name}'",
-        logical_type_of(node).map_or("", |(logical_type, ..)| logical_type)
+        node.annotation()
+            .and_then(|annotation| annotation.logical_type.as_deref())
+            .unwrap_or("")
     ))
 }
 
-fn annotated(kind: AvroKind, type_id: LogicalTypeID, conversion: Conversion) -> AvroType {
-    let mut result = AvroType::new(kind, type_id);
-    result.conversion = conversion;
-    result
-}
-
-fn decimal(kind: AvroKind, precision: u8, scale: u8) -> AvroType {
-    let mut result = AvroType::new(kind, LogicalTypeID::Decimal);
-    result.decimal_width = precision;
-    result.decimal_scale = scale;
-    result
-}
-
 fn primitive(node: &Node) -> Result<AvroType> {
-    let annotation = annotation(node);
+    let logical_kind = LogicalKind::of(node);
+    match (node, logical_kind) {
+        (Node::Boolean(_), None) => Ok(AvroType::new(AvroKind::Boolean, LogicalTypeID::Boolean)),
+        (Node::Boolean(_), Some(_)) => Err(unsupported_annotation(node, "boolean")),
+        (Node::Float(_), None) => Ok(AvroType::new(AvroKind::Float, LogicalTypeID::Float)),
+        (Node::Float(_), Some(_)) => Err(unsupported_annotation(node, "float")),
+        (Node::Double(_), None) => Ok(AvroType::new(AvroKind::Double, LogicalTypeID::Double)),
+        (Node::Double(_), Some(_)) => Err(unsupported_annotation(node, "double")),
+        (Node::Int(_), logical_kind) => int_type(node, logical_kind),
+        (Node::Long { .. }, logical_kind) => long_type(node, logical_kind),
+        (Node::String(_), logical_kind) => string_type(node, logical_kind),
+        (Node::Bytes(_), logical_kind) => bytes_type(node, logical_kind),
+        (Node::Fixed { size, .. }, logical_kind) => fixed_type(node, *size, logical_kind),
+        _ => Err(internal("Avro schema node is not a primitive")),
+    }
+}
+
+fn int_type(node: &Node, logical_kind: Option<LogicalKind>) -> Result<AvroType> {
+    Ok(match logical_kind {
+        None => AvroType::new(AvroKind::Int, LogicalTypeID::Integer),
+        Some(LogicalKind::Date) => AvroType::new(AvroKind::Int, LogicalTypeID::Date),
+        Some(LogicalKind::TimeMillis) => {
+            AvroType::with_conversion(AvroKind::Int, LogicalTypeID::Time, Conversion::TimeMillis)
+        }
+        Some(_) => return Err(unsupported_annotation(node, "int")),
+    })
+}
+
+fn long_type(node: &Node, logical_kind: Option<LogicalKind>) -> Result<AvroType> {
     let timestamp = |utc: bool| {
         if utc {
             LogicalTypeID::TimestampTz
@@ -252,224 +275,239 @@ fn primitive(node: &Node) -> Result<AvroType> {
             LogicalTypeID::Timestamp
         }
     };
-    Ok(match (node, annotation) {
-        (Node::Boolean { .. }, None) => AvroType::new(AvroKind::Boolean, LogicalTypeID::Boolean),
-        (Node::Boolean { .. }, Some(_)) => return Err(unsupported_annotation(node, "boolean")),
-        (Node::Float { .. }, None) => AvroType::new(AvroKind::Float, LogicalTypeID::Float),
-        (Node::Float { .. }, Some(_)) => return Err(unsupported_annotation(node, "float")),
-        (Node::Double { .. }, None) => AvroType::new(AvroKind::Double, LogicalTypeID::Double),
-        (Node::Double { .. }, Some(_)) => return Err(unsupported_annotation(node, "double")),
-        (Node::Int { .. }, annotation) => match annotation {
-            None => AvroType::new(AvroKind::Int, LogicalTypeID::Integer),
-            Some(Annotation::Date) => AvroType::new(AvroKind::Int, LogicalTypeID::Date),
-            Some(Annotation::TimeMillis) => {
-                annotated(AvroKind::Int, LogicalTypeID::Time, Conversion::TimeMillis)
-            }
-            Some(_) => return Err(unsupported_annotation(node, "int")),
-        },
-        (Node::Long { .. }, annotation) => {
-            let long = |type_id| AvroType::new(AvroKind::Long, type_id);
-            let millis = |type_id| annotated(AvroKind::Long, type_id, Conversion::TimestampMillis);
-            match annotation {
-                None => long(LogicalTypeID::BigInt),
-                Some(Annotation::TimeMicros) => {
-                    annotated(AvroKind::Long, LogicalTypeID::Time, Conversion::TimeMicros)
-                }
-                Some(Annotation::TimestampMillis { utc }) => millis(timestamp(utc)),
-                Some(Annotation::TimestampMicros { utc }) => long(timestamp(utc)),
-                Some(Annotation::TimestampNanos { utc: true }) => {
-                    long(LogicalTypeID::TimestampTzNs)
-                }
-                Some(Annotation::TimestampNanos { utc: false }) => long(LogicalTypeID::TimestampNs),
-                Some(Annotation::LocalTimestampMillis) => millis(LogicalTypeID::Timestamp),
-                Some(Annotation::LocalTimestampMicros) => long(LogicalTypeID::Timestamp),
-                Some(Annotation::LocalTimestampNanos) => long(LogicalTypeID::TimestampNs),
-                Some(_) => return Err(unsupported_annotation(node, "long")),
-            }
+    let long = |type_id| AvroType::new(AvroKind::Long, type_id);
+    let millis =
+        |type_id| AvroType::with_conversion(AvroKind::Long, type_id, Conversion::TimestampMillis);
+    Ok(match logical_kind {
+        None => long(LogicalTypeID::BigInt),
+        Some(LogicalKind::TimeMicros) => {
+            AvroType::with_conversion(AvroKind::Long, LogicalTypeID::Time, Conversion::TimeMicros)
         }
-        (Node::String { .. }, annotation) => match annotation {
-            None => AvroType::new(AvroKind::String, LogicalTypeID::Varchar),
-            Some(Annotation::Uuid) => {
-                annotated(AvroKind::String, LogicalTypeID::Uuid, Conversion::UuidText)
-            }
-            Some(_) => return Err(unsupported_annotation(node, "string")),
-        },
-        (Node::Bytes { .. }, annotation) => match annotation {
-            None => AvroType::new(AvroKind::Bytes, LogicalTypeID::Blob),
-            Some(Annotation::Decimal { precision, scale }) => {
-                decimal(AvroKind::Bytes, precision, scale)
-            }
-            Some(_) => return Err(unsupported_annotation(node, "bytes")),
-        },
-        (Node::Fixed { size, .. }, annotation) => {
-            let mut result = match annotation {
-                None => AvroType::new(AvroKind::Fixed, LogicalTypeID::Blob),
-                Some(Annotation::Decimal { precision, scale }) => {
-                    decimal(AvroKind::Fixed, precision, scale)
-                }
-                Some(Annotation::Uuid) if *size == 16 => {
-                    AvroType::new(AvroKind::Fixed, LogicalTypeID::Uuid)
-                }
-                Some(Annotation::Uuid) => {
-                    return Err(invalid_configuration(
-                        "logical type is uuid, but size != 16",
-                    ));
-                }
-                Some(Annotation::Duration) if *size == 12 => annotated(
-                    AvroKind::Fixed,
-                    LogicalTypeID::Interval,
-                    Conversion::Duration,
-                ),
-                Some(Annotation::Duration) => {
-                    return Err(invalid_input(
-                        "Avro logical type 'duration' requires a fixed of size 12",
-                    ));
-                }
-                Some(_) => return Err(unsupported_annotation(node, "fixed")),
-            };
-            result.fixed_size =
-                usize::try_from(*size).map_err(|_| invalid_input("Invalid Avro fixed size"))?;
-            result
-        }
-        _ => return Err(internal("Avro schema node is not a primitive")),
+        Some(LogicalKind::TimestampMillis { utc }) => millis(timestamp(utc)),
+        Some(LogicalKind::TimestampMicros { utc }) => long(timestamp(utc)),
+        Some(LogicalKind::TimestampNanos { utc: true }) => long(LogicalTypeID::TimestampTzNs),
+        Some(LogicalKind::TimestampNanos { utc: false }) => long(LogicalTypeID::TimestampNs),
+        Some(LogicalKind::LocalTimestampMillis) => millis(LogicalTypeID::Timestamp),
+        Some(LogicalKind::LocalTimestampMicros) => long(LogicalTypeID::Timestamp),
+        Some(LogicalKind::LocalTimestampNanos) => long(LogicalTypeID::TimestampNs),
+        Some(_) => return Err(unsupported_annotation(node, "long")),
     })
+}
+
+fn string_type(node: &Node, logical_kind: Option<LogicalKind>) -> Result<AvroType> {
+    Ok(match logical_kind {
+        None => AvroType::new(AvroKind::String, LogicalTypeID::Varchar),
+        Some(LogicalKind::Uuid) => {
+            AvroType::with_conversion(AvroKind::String, LogicalTypeID::Uuid, Conversion::UuidText)
+        }
+        Some(_) => return Err(unsupported_annotation(node, "string")),
+    })
+}
+
+fn bytes_type(node: &Node, logical_kind: Option<LogicalKind>) -> Result<AvroType> {
+    Ok(match logical_kind {
+        None => AvroType::new(AvroKind::Bytes, LogicalTypeID::Blob),
+        Some(LogicalKind::Decimal { precision, scale }) => {
+            AvroType::decimal(AvroKind::Bytes, precision, scale)
+        }
+        Some(_) => return Err(unsupported_annotation(node, "bytes")),
+    })
+}
+
+fn fixed_type(node: &Node, size: i64, logical_kind: Option<LogicalKind>) -> Result<AvroType> {
+    let mut result = match logical_kind {
+        None => AvroType::new(AvroKind::Fixed, LogicalTypeID::Blob),
+        Some(LogicalKind::Decimal { precision, scale }) => {
+            AvroType::decimal(AvroKind::Fixed, precision, scale)
+        }
+        Some(LogicalKind::Uuid) if size == 16 => {
+            AvroType::new(AvroKind::Fixed, LogicalTypeID::Uuid)
+        }
+        Some(LogicalKind::Uuid) => {
+            return Err(invalid_configuration(
+                "logical type is uuid, but size != 16",
+            ));
+        }
+        Some(LogicalKind::Duration) if size == 12 => AvroType::with_conversion(
+            AvroKind::Fixed,
+            LogicalTypeID::Interval,
+            Conversion::Duration,
+        ),
+        Some(LogicalKind::Duration) => {
+            return Err(invalid_input(
+                "Avro logical type 'duration' requires a fixed of size 12",
+            ));
+        }
+        Some(_) => return Err(unsupported_annotation(node, "fixed")),
+    };
+    result.fixed_size =
+        usize::try_from(size).map_err(|_| invalid_input("Invalid Avro fixed size"))?;
+    Ok(result)
 }
 
 /// Converts the Avro schema node `id` into the type tree it is read with.
 pub fn transform_schema(schema: &Schema, id: NodeId) -> Result<AvroType> {
-    transform_node(schema, id, &mut TransformState::default())
+    TypeTransformer::new(schema).transform_node(id)
 }
 
 // Named types can be referenced any number of times, so a small schema can expand into a huge or very deep tree.
 const MAX_TYPE_DEPTH: usize = 128;
 const MAX_TYPE_NODES: usize = 100_000;
 
-#[derive(Default)]
-struct TransformState {
+struct TypeTransformer<'s> {
+    schema: &'s Schema,
     parent_records: Vec<NodeId>,
     depth: usize,
     nodes: usize,
 }
 
-fn transform_node(schema: &Schema, id: NodeId, state: &mut TransformState) -> Result<AvroType> {
-    state.nodes += 1;
-    if state.nodes > MAX_TYPE_NODES {
-        return Err(invalid_input("Avro schema expands into too many types"));
+impl<'s> TypeTransformer<'s> {
+    fn new(schema: &'s Schema) -> Self {
+        Self {
+            schema,
+            parent_records: Vec::new(),
+            depth: 0,
+            nodes: 0,
+        }
     }
-    if state.depth == MAX_TYPE_DEPTH {
-        return Err(invalid_input("Avro schema is nested too deeply"));
-    }
-    state.depth += 1;
-    let result = transform_kind(schema, id, state);
-    state.depth -= 1;
-    let mut result = result?;
-    result.min_size = match result.kind {
-        AvroKind::Null => 0,
-        AvroKind::Float => 4,
-        AvroKind::Double => 8,
-        AvroKind::Fixed => result.fixed_size,
-        AvroKind::Record => result
-            .children
-            .iter()
-            .map(|(_, child)| child.min_size)
-            .sum(),
-        _ => 1,
-    };
-    Ok(result)
-}
 
-fn transform_kind(schema: &Schema, id: NodeId, state: &mut TransformState) -> Result<AvroType> {
-    let node = schema.node(id);
-    Ok(match node {
-        Node::Null => AvroType::new(AvroKind::Null, LogicalTypeID::SqlNull),
-        Node::Boolean { .. }
-        | Node::Int { .. }
-        | Node::Long { .. }
-        | Node::Float { .. }
-        | Node::Double { .. }
-        | Node::Bytes { .. }
-        | Node::String { .. }
-        | Node::Fixed { .. } => primitive(node)?,
-        Node::Union { branches } => {
-            let mut result = AvroType::new(AvroKind::Union, LogicalTypeID::Union);
-            let mut member_count = 0;
-            for (index, branch) in branches.iter().enumerate() {
-                let child = transform_node(schema, *branch, state)?;
-                if child.type_id == LogicalTypeID::SqlNull {
-                    result.union_members.push(None);
-                } else {
-                    result.union_members.push(Some(member_count));
-                    member_count += 1;
-                }
-                result.children.push((format!("u{index}"), child));
-            }
-            result
+    fn transform_node(&mut self, id: NodeId) -> Result<AvroType> {
+        self.nodes += 1;
+        if self.nodes > MAX_TYPE_NODES {
+            return Err(invalid_input("Avro schema expands into too many types"));
         }
-        Node::Record { name, fields, .. } => {
-            if state.parent_records.contains(&id) {
-                return Err(invalid_input(format!(
-                    "Recursive Avro types not supported: {name}"
-                )));
-            }
-            if fields.is_empty() {
-                // Kept as a marker, so that the offsets of the fields around it stay right
-                return Ok(AvroType::new(AvroKind::Record, LogicalTypeID::SqlNull));
-            }
-            state.parent_records.push(id);
-            let mut result = AvroType::new(AvroKind::Record, LogicalTypeID::Struct);
-            for field in fields {
-                let mut child = transform_node(schema, field.schema, state)?;
-                child.field_id = field.field_id;
-                if field.name.is_empty() {
-                    return Err(invalid_input("Empty avro field name"));
-                }
-                result.children.push((field.name.clone(), child));
-            }
-            state.parent_records.pop();
-            result
+        if self.depth == MAX_TYPE_DEPTH {
+            return Err(invalid_input("Avro schema is nested too deeply"));
         }
-        Node::Enum { symbols, .. } => {
-            let mut result = AvroType::new(AvroKind::Enum, LogicalTypeID::Enum);
-            result.enum_symbols = symbols.clone();
-            result
+        self.depth += 1;
+        let result = self.transform_kind(id);
+        self.depth -= 1;
+        let mut result = result?;
+        result.min_size = match result.kind {
+            AvroKind::Null => 0,
+            AvroKind::Float => 4,
+            AvroKind::Double => 8,
+            AvroKind::Fixed => result.fixed_size,
+            AvroKind::Record => result
+                .children
+                .iter()
+                .map(|(_, child)| child.min_size)
+                .sum(),
+            _ => 1,
+        };
+        Ok(result)
+    }
+
+    fn transform_kind(&mut self, id: NodeId) -> Result<AvroType> {
+        let node = self.schema.node(id);
+        match node {
+            Node::Null => Ok(AvroType::new(AvroKind::Null, LogicalTypeID::SqlNull)),
+            Node::Boolean(_)
+            | Node::Int(_)
+            | Node::Long { .. }
+            | Node::Float(_)
+            | Node::Double(_)
+            | Node::Bytes(_)
+            | Node::String(_)
+            | Node::Fixed { .. } => primitive(node),
+            Node::Union { branches } => self.transform_union(branches),
+            Node::Record { name, fields, .. } => self.transform_record(id, name, fields),
+            Node::Enum { symbols, .. } => {
+                let mut result = AvroType::new(AvroKind::Enum, LogicalTypeID::Enum);
+                result.enum_symbols = symbols.clone();
+                Ok(result)
+            }
+            Node::Array {
+                items,
+                element_id,
+                logical_type,
+            } => self.transform_array(*items, *element_id, logical_type.as_deref()),
+            Node::Map {
+                values,
+                key_id,
+                value_id,
+            } => self.transform_map(*values, *key_id, *value_id),
+            Node::Link { target } => self.transform_node(*target),
         }
-        Node::Array {
-            items,
-            element_id,
-            logical_type,
-        } => {
-            let mut child = transform_node(schema, *items, state)?;
-            child.field_id = *element_id;
-            let is_map = logical_type.as_deref() == Some("map");
-            let type_id = if is_map {
-                LogicalTypeID::Map
+    }
+
+    fn transform_union(&mut self, branches: &[NodeId]) -> Result<AvroType> {
+        let mut result = AvroType::new(AvroKind::Union, LogicalTypeID::Union);
+        let mut member_count = 0;
+        for (index, branch) in branches.iter().enumerate() {
+            let child = self.transform_node(*branch)?;
+            if child.type_id == LogicalTypeID::SqlNull {
+                result.union_members.push(None);
             } else {
-                LogicalTypeID::List
-            };
-            let mut result = AvroType::new(AvroKind::Array, type_id);
-            result.children.push(("list_entry".to_owned(), child));
-            result
+                result.union_members.push(Some(member_count));
+                member_count += 1;
+            }
+            result.children.push((format!("u{index}"), child));
         }
-        Node::Map {
-            values,
-            key_id,
-            value_id,
-        } => {
-            let mut key = AvroType::new(AvroKind::String, LogicalTypeID::Varchar);
-            key.field_id = *key_id;
-            let mut value = transform_node(schema, *values, state)?;
-            value.field_id = *value_id;
-            let mut result = AvroType::new(AvroKind::Map, LogicalTypeID::Map);
-            result.children.push(("key_entry".to_owned(), key));
-            result.children.push(("value_entry".to_owned(), value));
-            result
+        Ok(result)
+    }
+
+    fn transform_record(&mut self, id: NodeId, name: &str, fields: &[Field]) -> Result<AvroType> {
+        if self.parent_records.contains(&id) {
+            return Err(invalid_input(format!(
+                "Recursive Avro types not supported: {name}"
+            )));
         }
-        Node::Link { target } => transform_node(schema, *target, state)?,
-    })
+        if fields.is_empty() {
+            // Kept as a marker, so that the offsets of the fields around it stay right
+            return Ok(AvroType::new(AvroKind::Record, LogicalTypeID::SqlNull));
+        }
+        self.parent_records.push(id);
+        let mut result = AvroType::new(AvroKind::Record, LogicalTypeID::Struct);
+        for field in fields {
+            let mut child = self.transform_node(field.schema)?;
+            child.field_id = field.field_id;
+            if field.name.is_empty() {
+                return Err(invalid_input("Empty avro field name"));
+            }
+            result.children.push((field.name.clone(), child));
+        }
+        self.parent_records.pop();
+        Ok(result)
+    }
+
+    fn transform_array(
+        &mut self,
+        items: NodeId,
+        element_id: Option<i32>,
+        logical_type: Option<&str>,
+    ) -> Result<AvroType> {
+        let mut child = self.transform_node(items)?;
+        child.field_id = element_id;
+        let type_id = if logical_type == Some("map") {
+            LogicalTypeID::Map
+        } else {
+            LogicalTypeID::List
+        };
+        let mut result = AvroType::new(AvroKind::Array, type_id);
+        result.children.push(("list_entry".to_owned(), child));
+        Ok(result)
+    }
+
+    fn transform_map(
+        &mut self,
+        values: NodeId,
+        key_id: Option<i32>,
+        value_id: Option<i32>,
+    ) -> Result<AvroType> {
+        let mut key = AvroType::new(AvroKind::String, LogicalTypeID::Varchar);
+        key.field_id = key_id;
+        let mut value = self.transform_node(values)?;
+        value.field_id = value_id;
+        let mut result = AvroType::new(AvroKind::Map, LogicalTypeID::Map);
+        result.children.push(("key_entry".to_owned(), key));
+        result.children.push(("value_entry".to_owned(), value));
+        Ok(result)
+    }
 }
 
-/// The SQLNULL type, which the type constructors do not create.
-pub fn null_type(context: &Context) -> Result<LogicalType> {
+// The SQLNULL type, which the type constructors do not create.
+fn null_type(context: &Context) -> Result<LogicalType> {
     LogicalType::from_text(context, "\"NULL\"")
 }
 
@@ -537,91 +575,96 @@ fn with_field_id(mut column: AvroColumn, avro_type: &AvroType) -> AvroColumn {
     column
 }
 
-/// Converts an Avro type into the DuckDB column it is read into.
-pub fn transform_avro_type(
-    context: &Context,
-    name: &str,
-    avro_type: &AvroType,
-) -> Result<AvroColumn> {
-    match avro_type.type_id {
-        LogicalTypeID::Struct => {
-            let children = avro_type
-                .children
-                .iter()
-                .map(|(child_name, child)| transform_avro_type(context, child_name, child))
-                .collect::<Result<Vec<_>>>()?;
-            let mut result =
-                AvroColumn::new(name, named_type(context, LogicalTypeID::Struct, &children)?);
-            result.children = children;
-            Ok(with_field_id(result, avro_type))
-        }
-        LogicalTypeID::Map | LogicalTypeID::List => {
-            let mut children = if avro_type.kind == AvroKind::Array {
-                let element = transform_avro_type(context, "list", &avro_type.children[0].1)?;
-                if avro_type.type_id == LogicalTypeID::List {
-                    let list_type =
-                        positional_type(context, LogicalTypeID::List, &[&element.logical_type])?;
-                    let mut result = AvroColumn::new(name, list_type);
-                    result.children.push(element);
-                    return Ok(with_field_id(result, avro_type));
-                }
-                if element.type_id()? != LogicalTypeID::Struct || element.children.len() != 2 {
-                    return Err(invalid_input(
-                        "Avro array with logical type 'map' must contain key/value records",
-                    ));
-                }
-                element.children
-            } else {
-                vec![
-                    transform_avro_type(context, "key", &avro_type.children[0].1)?,
-                    transform_avro_type(context, "value", &avro_type.children[1].1)?,
-                ]
-            };
-            children[0].name = "key".to_owned();
-            children[1].name = "value".to_owned();
-            let map_type = positional_type(
-                context,
-                LogicalTypeID::Map,
-                &[&children[0].logical_type, &children[1].logical_type],
-            )?;
-            let mut key_value = AvroColumn::new(
-                "key_value",
-                named_type(context, LogicalTypeID::Struct, &children)?,
-            );
-            key_value.children = children;
-            let mut result = AvroColumn::new(name, map_type);
-            result.children.push(key_value);
-            Ok(with_field_id(result, avro_type))
-        }
-        LogicalTypeID::Union => {
-            let mut children = avro_type
-                .children
-                .iter()
-                .filter(|(_, child)| child.type_id != LogicalTypeID::SqlNull)
-                .map(|(child_name, child)| transform_avro_type(context, child_name, child))
-                .collect::<Result<Vec<_>>>()?;
-            if children.len() == 1 {
-                let mut result = children.pop().expect("one child");
-                result.name = name.to_owned();
-                return Ok(with_field_id(result, avro_type));
+impl AvroType {
+    /// The DuckDB column this type is read into.
+    pub fn to_column(&self, context: &Context, name: &str) -> Result<AvroColumn> {
+        let result = match self.type_id {
+            LogicalTypeID::Struct => self.struct_column(context, name)?,
+            LogicalTypeID::Map | LogicalTypeID::List if self.kind == AvroKind::Array => {
+                self.array_column(context, name)?
             }
-            if children.is_empty() {
-                if avro_type.children.is_empty() {
-                    return Err(invalid_input("Empty union type"));
-                }
-                return Ok(with_field_id(
-                    AvroColumn::new(name, null_type(context)?),
-                    avro_type,
-                ));
+            LogicalTypeID::Map => {
+                let children = vec![
+                    self.children[0].1.to_column(context, "key")?,
+                    self.children[1].1.to_column(context, "value")?,
+                ];
+                map_column(context, name, children)?
             }
-            let mut result =
-                AvroColumn::new(name, named_type(context, LogicalTypeID::Union, &children)?);
-            result.children = children;
-            Ok(with_field_id(result, avro_type))
-        }
-        _ => Ok(with_field_id(
-            AvroColumn::new(name, primitive_type(context, avro_type)?),
-            avro_type,
-        )),
+            LogicalTypeID::Union => self.union_column(context, name)?,
+            _ => AvroColumn::new(name, primitive_type(context, self)?),
+        };
+        Ok(with_field_id(result, self))
     }
+
+    fn struct_column(&self, context: &Context, name: &str) -> Result<AvroColumn> {
+        let children = self
+            .children
+            .iter()
+            .map(|(child_name, child)| child.to_column(context, child_name))
+            .collect::<Result<Vec<_>>>()?;
+        let mut result =
+            AvroColumn::new(name, named_type(context, LogicalTypeID::Struct, &children)?);
+        result.children = children;
+        Ok(result)
+    }
+
+    fn array_column(&self, context: &Context, name: &str) -> Result<AvroColumn> {
+        let element = self.children[0].1.to_column(context, "list")?;
+        if self.type_id == LogicalTypeID::List {
+            let list_type =
+                positional_type(context, LogicalTypeID::List, &[&element.logical_type])?;
+            let mut result = AvroColumn::new(name, list_type);
+            result.children.push(element);
+            return Ok(result);
+        }
+        if element.logical_type.id()? != LogicalTypeID::Struct || element.children.len() != 2 {
+            return Err(invalid_input(
+                "Avro array with logical type 'map' must contain key/value records",
+            ));
+        }
+        map_column(context, name, element.children)
+    }
+
+    fn union_column(&self, context: &Context, name: &str) -> Result<AvroColumn> {
+        let mut children = self
+            .children
+            .iter()
+            .filter(|(_, child)| child.type_id != LogicalTypeID::SqlNull)
+            .map(|(child_name, child)| child.to_column(context, child_name))
+            .collect::<Result<Vec<_>>>()?;
+        if children.len() == 1 {
+            let mut result = children.pop().expect("one child");
+            result.name = name.to_owned();
+            return Ok(result);
+        }
+        if children.is_empty() {
+            if self.children.is_empty() {
+                return Err(invalid_input("Empty union type"));
+            }
+            return Ok(AvroColumn::new(name, null_type(context)?));
+        }
+
+        let mut result =
+            AvroColumn::new(name, named_type(context, LogicalTypeID::Union, &children)?);
+        result.children = children;
+        Ok(result)
+    }
+}
+
+fn map_column(context: &Context, name: &str, mut children: Vec<AvroColumn>) -> Result<AvroColumn> {
+    children[0].name = "key".to_owned();
+    children[1].name = "value".to_owned();
+    let map_type = positional_type(
+        context,
+        LogicalTypeID::Map,
+        &[&children[0].logical_type, &children[1].logical_type],
+    )?;
+    let mut key_value = AvroColumn::new(
+        "key_value",
+        named_type(context, LogicalTypeID::Struct, &children)?,
+    );
+    key_value.children = children;
+    let mut result = AvroColumn::new(name, map_type);
+    result.children.push(key_value);
+    Ok(result)
 }

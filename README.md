@@ -116,16 +116,16 @@ The extension is written in Rust against [duckdb-neo](https://github.com/duckdb/
 `read_avro` is a multi-file function built on top of `read_single_avro_file`, which reads a single file; the multi-file layer provides globbing, lists of files, `filename`, `union_by_name`, hive partitioning and the like. A single file is scanned in parallel, one Avro block per thread at a time.
 
 ### Building
-The build follows DuckDB's [Rust extension template](https://github.com/duckdb/extension-template-rs). It needs Rust, Python 3 (with `venv`) and Make:
+The build follows DuckDB's [Rust extension template](https://github.com/duckdb/extension-template-rs). It needs Rust, Python 3 (with `venv`), Make, libclang and a DuckDB source tree built with `make reldebug`: the extension is built against the `neo-to-2.1` branch of duckdb-neo, which follows the C API of DuckDB's development branch, so its bindings are generated from the headers of that tree (`DUCKDB_SOURCE`) and the extension loads only into that build.
 
 ```shell
 git submodule update --init
-make configure   # sets up a Python venv with DuckDB and its SQLLogicTest runner
-make debug       # or: make release
-make test_debug  # or: make test_release
+make configure                                  # sets up a Python venv for the build scripts
+make debug DUCKDB_SOURCE=path/to/duckdb         # or: make release
+make test_debug DUCKDB_SOURCE=path/to/duckdb    # or: make test_release; runs test/sql with the tree's test runner
 ```
 
-The loadable extension is written to `build/debug/avro.duckdb_extension`. Load it into the DuckDB version it was built for (`TARGET_DUCKDB_VERSION` in the `Makefile`) with `duckdb -unsigned -cmd "LOAD 'build/debug/avro.duckdb_extension'"`. `cargo test -p avro_core` runs the Rust tests.
+The loadable extension is written to `build/debug/avro.duckdb_extension`. Load it into the DuckDB it was built against with `path/to/duckdb/build/reldebug/duckdb -unsigned -cmd "LOAD 'build/debug/avro.duckdb_extension'"`. `DUCKDB_INCLUDE_DIR=path/to/duckdb/src/include DUCKDB_LIB_DIR=path/to/duckdb/build/reldebug/src cargo test -p avro_core` runs the Rust tests.
 
 ### Limitations & Next Steps
 - There is currently no support for filter **pushdown**; projection pushdown is supported.

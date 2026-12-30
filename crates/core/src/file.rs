@@ -20,18 +20,30 @@ pub struct FileArgument {
     pub options: Vec<(String, Value)>,
 }
 
-impl FileArgument {
-    pub fn parse(file: &Value) -> Result<FileArgument> {
+impl From<String> for FileArgument {
+    /// A file given by its path alone.
+    fn from(path: String) -> Self {
+        FileArgument {
+            path,
+            options: Vec::new(),
+        }
+    }
+}
+
+impl TryFrom<&Value> for FileArgument {
+    type Error = duckdb_neo::Error;
+
+    fn try_from(file: &Value) -> Result<FileArgument> {
         if file.is_null()? {
             return Err(invalid_input("A file cannot be NULL"));
         }
+
         let file_type = file.logical_type()?;
         match file_type.id()? {
             LogicalTypeID::Varchar => {
-                return Ok(FileArgument {
-                    path: file.get::<String>()?.unwrap_or_default(),
-                    options: Vec::new(),
-                });
+                return Ok(FileArgument::from(
+                    file.get::<String>()?.unwrap_or_default(),
+                ));
             }
             LogicalTypeID::Struct => {}
             _ => {
@@ -41,6 +53,7 @@ impl FileArgument {
                 )));
             }
         }
+
         let mut path = None;
         let mut options = Vec::new();
         for (index, (name, _)) in file_type.get_params()?.into_iter().enumerate() {
@@ -59,6 +72,7 @@ impl FileArgument {
                 options.push((name, child));
             }
         }
+
         let path = path.ok_or_else(|| {
             invalid_input(
                 "A file struct must have a non-NULL VARCHAR \"filename\" field holding the path of the file",
@@ -68,21 +82,24 @@ impl FileArgument {
     }
 }
 
-/// Reads the whole file into memory, through the external file cache.
-pub fn read_file(context: &Context, file: &FileArgument) -> Result<Vec<u8>> {
-    let fs = FileSystem::new(context)?;
-    let mut builder = FileBuilder::new(&fs, &file.path)?
-        .read()
-        .external_file_cache();
-    for (name, value) in &file.options {
-        builder = builder.set_value(name, value)?;
+impl FileArgument {
+    /// Reads the whole file into memory, through the external file cache.
+    pub fn read(&self, context: &Context) -> Result<Vec<u8>> {
+        let fs = FileSystem::new(context)?;
+        let mut builder = FileBuilder::new(&fs, &self.path)?
+            .read()
+            .external_file_cache();
+        for (name, value) in &self.options {
+            builder = builder.set_value(name, value)?;
+        }
+
+        let handle = builder.open()?;
+        let size =
+            usize::try_from(handle.size()?).map_err(|_| invalid_input("Avro file is too large"))?;
+        let mut buffer = vec![0; size];
+        if size > 0 {
+            handle.read_exact_at(0, &mut buffer)?;
+        }
+        Ok(buffer)
     }
-    let handle = builder.open()?;
-    let size =
-        usize::try_from(handle.size()?).map_err(|_| invalid_input("Avro file is too large"))?;
-    let mut buffer = vec![0; size];
-    if size > 0 {
-        handle.read_exact_at(0, &mut buffer)?;
-    }
-    Ok(buffer)
 }

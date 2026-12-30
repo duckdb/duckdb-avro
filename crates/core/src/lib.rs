@@ -8,6 +8,7 @@ pub mod decode;
 pub mod error;
 pub mod field_ids;
 pub mod file;
+mod logical_type;
 pub mod metadata;
 pub mod reader;
 pub mod types;

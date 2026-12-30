@@ -4,6 +4,8 @@
 
 require avro
 
+require json
+
 statement ok
 COPY (
     FROM VALUES

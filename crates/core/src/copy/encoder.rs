@@ -13,12 +13,12 @@ use duckdb_neo::{
     vector::{ReadableNativeElement, Unknown, Vector, VectorReader},
 };
 
-use super::schema::{EMPTY_STRUCT_MARKER, decimal_fixed_size, struct_children, type_param};
-use crate::avro::binary::{
-    write_boolean, write_bytes, write_double, write_float, write_int, write_long,
-};
+use super::schema::{EMPTY_STRUCT_MARKER, decimal_fixed_size};
+use crate::avro::binary::AvroWrite;
 use crate::avro::schema::{Node, NodeId, Schema};
 use crate::error::{internal, invalid_input};
+use crate::logical_type::NestedLogicalType;
+use crate::types::{DecimalStorage, EnumIndexWidth};
 
 #[derive(Debug)]
 enum EncoderKind {
@@ -39,7 +39,7 @@ enum EncoderKind {
     TimestampTzNs,
     Uuid,
     Decimal {
-        width: u8,
+        width: u32,
         size: usize,
     },
     Struct(Vec<(usize, ColumnEncoder)>),
@@ -52,25 +52,6 @@ enum EncoderKind {
     Union(Vec<ColumnEncoder>),
 }
 
-#[derive(Debug, Clone, Copy)]
-enum EnumIndexWidth {
-    U8,
-    U16,
-    U32,
-}
-
-impl EnumIndexWidth {
-    fn for_symbol_count(count: usize) -> Self {
-        if count <= usize::from(u8::MAX) {
-            Self::U8
-        } else if count <= usize::from(u16::MAX) {
-            Self::U16
-        } else {
-            Self::U32
-        }
-    }
-}
-
 /// How the values of one column (or nested field) are encoded: its Avro type is nullable when it is the union
 /// `["null", T]`.
 #[derive(Debug)]
@@ -78,6 +59,21 @@ pub struct ColumnEncoder {
     type_name: String,
     nullable: bool,
     kind: EncoderKind,
+}
+
+/// The encoders of the columns of the root record of `schema`.
+pub fn column_encoders(schema: &Schema, types: &[LogicalType]) -> Result<Vec<ColumnEncoder>> {
+    let Node::Record { fields, .. } = schema.node(schema.resolve(schema.root())) else {
+        return Err(internal("The Avro schema of the file is not a record"));
+    };
+    if fields.len() != types.len() {
+        return Err(internal("The Avro schema does not match the columns"));
+    }
+    types
+        .iter()
+        .zip(fields)
+        .map(|(logical_type, field)| ColumnEncoder::new(logical_type, schema, field.schema))
+        .collect()
 }
 
 fn schema_mismatch(logical_type: &LogicalType) -> duckdb_neo::Error {
@@ -96,21 +92,6 @@ fn non_null_branch(schema: &Schema, node: NodeId) -> (bool, NodeId) {
         return (true, schema.resolve(*value));
     }
     (false, node)
-}
-
-/// The encoders of the columns of the root record of `schema`.
-pub fn column_encoders(schema: &Schema, types: &[LogicalType]) -> Result<Vec<ColumnEncoder>> {
-    let Node::Record { fields, .. } = schema.node(schema.resolve(schema.root())) else {
-        return Err(internal("The Avro schema of the file is not a record"));
-    };
-    if fields.len() != types.len() {
-        return Err(internal("The Avro schema does not match the columns"));
-    }
-    types
-        .iter()
-        .zip(fields)
-        .map(|(logical_type, field)| ColumnEncoder::new(logical_type, schema, field.schema))
-        .collect()
 }
 
 fn union_branches(schema: &Schema, node: NodeId, member_count: usize) -> Option<(bool, &[NodeId])> {
@@ -136,6 +117,7 @@ impl ColumnEncoder {
         if logical_type.id()? == LogicalTypeID::Union {
             return Self::union(logical_type, schema, node);
         }
+
         let (nullable, node) = non_null_branch(schema, node);
         let kind = match logical_type.id()? {
             LogicalTypeID::SqlNull => EncoderKind::Null,
@@ -154,86 +136,11 @@ impl ColumnEncoder {
             LogicalTypeID::TimestampTz => EncoderKind::TimestampTz,
             LogicalTypeID::TimestampTzNs => EncoderKind::TimestampTzNs,
             LogicalTypeID::Uuid => EncoderKind::Uuid,
-            LogicalTypeID::Decimal => {
-                let Node::Fixed {
-                    size: fixed_size, ..
-                } = schema.node(node)
-                else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let width = DecimalSignature::from_logical_type(logical_type)?.width;
-                let size = decimal_fixed_size(width)?;
-                if *fixed_size != size as i64 {
-                    return Err(schema_mismatch(logical_type));
-                }
-                EncoderKind::Decimal { width, size }
-            }
-            LogicalTypeID::Struct => {
-                let Node::Record { fields, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let children = struct_children(logical_type)?
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, (name, _))| name != EMPTY_STRUCT_MARKER)
-                    .collect::<Vec<_>>();
-                if children.len() != fields.len() {
-                    return Err(schema_mismatch(logical_type));
-                }
-                let encoders = children
-                    .into_iter()
-                    .zip(fields)
-                    .map(|((index, (_, child_type)), field)| {
-                        Ok((
-                            index,
-                            ColumnEncoder::new(&child_type, schema, field.schema)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                EncoderKind::Struct(encoders)
-            }
-            LogicalTypeID::List => {
-                let Node::Array { items, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                EncoderKind::List(Box::new(ColumnEncoder::new(
-                    &type_param(logical_type, 0)?,
-                    schema,
-                    *items,
-                )?))
-            }
-            LogicalTypeID::Map => {
-                let Node::Array { items, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let Node::Record { fields, .. } = schema.node(schema.resolve(*items)) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                let [key, value] = fields.as_slice() else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                EncoderKind::Map {
-                    key: Box::new(ColumnEncoder::new(
-                        &type_param(logical_type, 0)?,
-                        schema,
-                        key.schema,
-                    )?),
-                    value: Box::new(ColumnEncoder::new(
-                        &type_param(logical_type, 1)?,
-                        schema,
-                        value.schema,
-                    )?),
-                }
-            }
-            LogicalTypeID::Enum => {
-                let Node::Enum { symbols, .. } = schema.node(node) else {
-                    return Err(schema_mismatch(logical_type));
-                };
-                if symbols.len() != logical_type.get_params()?.len() {
-                    return Err(schema_mismatch(logical_type));
-                }
-                EncoderKind::Enum(EnumIndexWidth::for_symbol_count(symbols.len()))
-            }
+            LogicalTypeID::Decimal => EncoderKind::decimal(logical_type, schema.node(node))?,
+            LogicalTypeID::Struct => EncoderKind::record(logical_type, schema, node)?,
+            LogicalTypeID::List => EncoderKind::list(logical_type, schema, node)?,
+            LogicalTypeID::Map => EncoderKind::map(logical_type, schema, node)?,
+            LogicalTypeID::Enum => EncoderKind::enumeration(logical_type, schema.node(node))?,
             _ => return Err(schema_mismatch(logical_type)),
         };
         Ok(Self {
@@ -244,7 +151,7 @@ impl ColumnEncoder {
     }
 
     fn union(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
-        let members = struct_children(logical_type)?;
+        let members = logical_type.struct_children()?;
         let (nullable, branches) = union_branches(schema, node, members.len())
             .ok_or_else(|| schema_mismatch(logical_type))?;
         let members = members
@@ -257,6 +164,97 @@ impl ColumnEncoder {
             nullable,
             kind: EncoderKind::Union(members),
         })
+    }
+}
+
+impl EncoderKind {
+    fn decimal(logical_type: &LogicalType, node: &Node) -> Result<Self> {
+        let Node::Fixed {
+            size: fixed_size, ..
+        } = node
+        else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let width = DecimalSignature::from_logical_type(logical_type)?.width;
+        let size = decimal_fixed_size(width)?;
+        if *fixed_size != size as i64 {
+            return Err(schema_mismatch(logical_type));
+        }
+        Ok(EncoderKind::Decimal { width, size })
+    }
+
+    fn record(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
+        let Node::Record { fields, .. } = schema.node(node) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let children = logical_type
+            .struct_children()?
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (name, _))| name != EMPTY_STRUCT_MARKER)
+            .collect::<Vec<_>>();
+        if children.len() != fields.len() {
+            return Err(schema_mismatch(logical_type));
+        }
+
+        let encoders = children
+            .into_iter()
+            .zip(fields)
+            .map(|((index, (_, child_type)), field)| {
+                Ok((
+                    index,
+                    ColumnEncoder::new(&child_type, schema, field.schema)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(EncoderKind::Struct(encoders))
+    }
+
+    fn list(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
+        let Node::Array { items, .. } = schema.node(node) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        Ok(EncoderKind::List(Box::new(ColumnEncoder::new(
+            &logical_type.type_param(0)?,
+            schema,
+            *items,
+        )?)))
+    }
+
+    fn map(logical_type: &LogicalType, schema: &Schema, node: NodeId) -> Result<Self> {
+        let Node::Array { items, .. } = schema.node(node) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let Node::Record { fields, .. } = schema.node(schema.resolve(*items)) else {
+            return Err(schema_mismatch(logical_type));
+        };
+        let [key, value] = fields.as_slice() else {
+            return Err(schema_mismatch(logical_type));
+        };
+        Ok(EncoderKind::Map {
+            key: Box::new(ColumnEncoder::new(
+                &logical_type.type_param(0)?,
+                schema,
+                key.schema,
+            )?),
+            value: Box::new(ColumnEncoder::new(
+                &logical_type.type_param(1)?,
+                schema,
+                value.schema,
+            )?),
+        })
+    }
+
+    fn enumeration(logical_type: &LogicalType, node: &Node) -> Result<Self> {
+        let Node::Enum { symbols, .. } = node else {
+            return Err(schema_mismatch(logical_type));
+        };
+        if symbols.len() != logical_type.param_count()? {
+            return Err(schema_mismatch(logical_type));
+        }
+        Ok(EncoderKind::Enum(EnumIndexWidth::for_symbol_count(
+            symbols.len(),
+        )))
     }
 }
 
@@ -325,6 +323,20 @@ enum Values<'a> {
     },
 }
 
+impl<'a> Values<'a> {
+    fn decimal(vector: &'a Vector<'a, Unknown>, width: u32, size: usize) -> Result<Self> {
+        // The width is at most 38 here: wider DECIMALs have no fixed size
+        Ok(
+            match DecimalStorage::for_width(width).unwrap_or(DecimalStorage::Huge) {
+                DecimalStorage::Short => Values::ShortDecimal(reader(vector)?, size),
+                DecimalStorage::Word => Values::WordDecimal(reader(vector)?, size),
+                DecimalStorage::Long => Values::LongDecimal(reader(vector)?, size),
+                DecimalStorage::Huge => Values::HugeDecimal(reader(vector)?, size),
+            },
+        )
+    }
+}
+
 /// The rows of one (flat) vector, read to be encoded with its column's encoder.
 pub struct ColumnReader<'a> {
     encoder: &'a ColumnEncoder,
@@ -369,6 +381,54 @@ impl<'a> EnumValues<'a> {
     }
 }
 
+trait AvroElement: ReadableNativeElement + 'static {
+    fn write_avro(value: Self::Ref<'_>, out: &mut Vec<u8>);
+}
+
+macro_rules! avro_elements {
+    ($($element:ty => |$value:ident, $out:ident| $write:expr;)*) => {
+        $(impl AvroElement for $element {
+            fn write_avro($value: Self::Ref<'_>, $out: &mut Vec<u8>) {
+                $write
+            }
+        })*
+    };
+}
+
+avro_elements! {
+    bool => |value, out| out.write_boolean(*value);
+    i32 => |value, out| out.write_int(*value);
+    i64 => |value, out| out.write_long(*value);
+    f32 => |value, out| out.write_float(*value);
+    f64 => |value, out| out.write_double(*value);
+    UncheckedString => |value, out| out.write_bytes(value.as_bytes());
+    BlobValue => |value, out| out.write_bytes(value);
+    DateValue => |value, out| out.write_int(value.0);
+    TimeValue => |value, out| out.write_long(value.0);
+    TimestampValue => |value, out| out.write_long(value.0);
+    TimestampMsValue => |value, out| out.write_long(value.0);
+    TimestampNsValue => |value, out| out.write_long(value.0);
+    TimestampTzValue => |value, out| out.write_long(value.0);
+    TimestampTzNsValue => |value, out| out.write_long(value.0);
+    UuidValueRaw => |value, out| out.extend_from_slice(&value.to_bytes());
+}
+
+trait DecimalElement: ReadableNativeElement + 'static {
+    fn unscaled(value: Self::Ref<'_>) -> i128;
+}
+
+macro_rules! decimal_elements {
+    ($($element:ty),*) => {
+        $(impl DecimalElement for $element {
+            fn unscaled(value: Self::Ref<'_>) -> i128 {
+                value.0.into()
+            }
+        })*
+    };
+}
+
+decimal_elements!(ShortDecimal, WordDecimal, LongDecimal, HugeDecimal);
+
 fn write_decimal(out: &mut Vec<u8>, value: i128, size: usize) {
     let bytes = value.to_be_bytes();
     out.extend_from_slice(&bytes[bytes.len() - size..]);
@@ -394,12 +454,7 @@ impl<'a> ColumnReader<'a> {
             EncoderKind::TimestampTz => Values::TimestampTz(reader(vector)?),
             EncoderKind::TimestampTzNs => Values::TimestampTzNs(reader(vector)?),
             EncoderKind::Uuid => Values::Uuid(reader(vector)?),
-            EncoderKind::Decimal { width, size } => match width {
-                ..=4 => Values::ShortDecimal(reader(vector)?, *size),
-                5..=9 => Values::WordDecimal(reader(vector)?, *size),
-                10..=18 => Values::LongDecimal(reader(vector)?, *size),
-                _ => Values::HugeDecimal(reader(vector)?, *size),
-            },
+            EncoderKind::Decimal { width, size } => Values::decimal(vector, *width, *size)?,
             EncoderKind::Struct(fields) => Values::Struct {
                 rows: reader(vector)?,
                 fields: fields
@@ -437,7 +492,7 @@ impl<'a> ColumnReader<'a> {
 
     fn write_null(&self, out: &mut Vec<u8>) -> Result<()> {
         if self.encoder.nullable {
-            write_long(out, 0);
+            out.write_long(0);
         } else if !matches!(self.encoder.kind, EncoderKind::Null) {
             return Err(non_nullable_error(&self.encoder.type_name));
         }
@@ -454,93 +509,67 @@ impl<'a> ColumnReader<'a> {
             return self.write_null(out);
         };
         if self.encoder.nullable {
-            write_long(out, 1);
+            out.write_long(1);
         }
         write(out, value)
+    }
+
+    fn write_element<T: AvroElement>(
+        &self,
+        values: &VectorReader<'_, T>,
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.write(values.get(row)?, out, |out, value| {
+            T::write_avro(value, out);
+            Ok(())
+        })
+    }
+
+    fn write_decimal_element<T: DecimalElement>(
+        &self,
+        values: &VectorReader<'_, T>,
+        size: usize,
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.write(values.get(row)?, out, |out, value| {
+            write_decimal(out, T::unscaled(value), size);
+            Ok(())
+        })
     }
 
     /// Appends the encoding of `row`.
     pub fn encode(&self, row: usize, out: &mut Vec<u8>) -> Result<()> {
         match &self.values {
             Values::Null => self.write_null(out),
-            Values::Boolean(values) => self.write(values.get(row)?, out, |out, value| {
-                write_boolean(out, *value);
-                Ok(())
-            }),
-            Values::Integer(values) => self.write(values.get(row)?, out, |out, value| {
-                write_int(out, *value);
-                Ok(())
-            }),
-            Values::BigInt(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, *value);
-                Ok(())
-            }),
-            Values::Float(values) => self.write(values.get(row)?, out, |out, value| {
-                write_float(out, *value);
-                Ok(())
-            }),
-            Values::Double(values) => self.write(values.get(row)?, out, |out, value| {
-                write_double(out, *value);
-                Ok(())
-            }),
-            Values::Varchar(values) => self.write(values.get(row)?, out, |out, value| {
-                write_bytes(out, value.as_bytes());
-                Ok(())
-            }),
-            Values::Blob(values) => self.write(values.get(row)?, out, |out, value| {
-                write_bytes(out, value);
-                Ok(())
-            }),
-            Values::Date(values) => self.write(values.get(row)?, out, |out, value| {
-                write_int(out, value.0);
-                Ok(())
-            }),
-            Values::Time(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::Timestamp(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampMs(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampNs(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampTz(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::TimestampTzNs(values) => self.write(values.get(row)?, out, |out, value| {
-                write_long(out, value.0);
-                Ok(())
-            }),
-            Values::Uuid(values) => self.write(values.get(row)?, out, |out, value| {
-                out.extend_from_slice(&value.to_bytes());
-                Ok(())
-            }),
+            Values::Boolean(values) => self.write_element(values, row, out),
+            Values::Integer(values) => self.write_element(values, row, out),
+            Values::BigInt(values) => self.write_element(values, row, out),
+            Values::Float(values) => self.write_element(values, row, out),
+            Values::Double(values) => self.write_element(values, row, out),
+            Values::Varchar(values) => self.write_element(values, row, out),
+            Values::Blob(values) => self.write_element(values, row, out),
+            Values::Date(values) => self.write_element(values, row, out),
+            Values::Time(values) => self.write_element(values, row, out),
+            Values::Timestamp(values) => self.write_element(values, row, out),
+            Values::TimestampMs(values) => self.write_element(values, row, out),
+            Values::TimestampNs(values) => self.write_element(values, row, out),
+            Values::TimestampTz(values) => self.write_element(values, row, out),
+            Values::TimestampTzNs(values) => self.write_element(values, row, out),
+            Values::Uuid(values) => self.write_element(values, row, out),
             Values::ShortDecimal(values, size) => {
-                self.write(values.get(row)?, out, |out, value| {
-                    write_decimal(out, value.0.into(), *size);
-                    Ok(())
-                })
+                self.write_decimal_element(values, *size, row, out)
             }
-            Values::WordDecimal(values, size) => self.write(values.get(row)?, out, |out, value| {
-                write_decimal(out, value.0.into(), *size);
-                Ok(())
-            }),
-            Values::LongDecimal(values, size) => self.write(values.get(row)?, out, |out, value| {
-                write_decimal(out, value.0.into(), *size);
-                Ok(())
-            }),
-            Values::HugeDecimal(values, size) => self.write(values.get(row)?, out, |out, value| {
-                write_decimal(out, value.0, *size);
-                Ok(())
-            }),
+            Values::WordDecimal(values, size) => {
+                self.write_decimal_element(values, *size, row, out)
+            }
+            Values::LongDecimal(values, size) => {
+                self.write_decimal_element(values, *size, row, out)
+            }
+            Values::HugeDecimal(values, size) => {
+                self.write_decimal_element(values, *size, row, out)
+            }
             Values::Struct { rows, fields } => self.write(rows.get(row)?, out, |out, ()| {
                 for field in fields {
                     field.encode(row, out)?;
@@ -548,15 +577,7 @@ impl<'a> ColumnReader<'a> {
                 Ok(())
             }),
             Values::List { rows, items } => self.write(rows.get(row)?, out, |out, entry| {
-                let (offset, length) = entry_range(entry)?;
-                if length > 0 {
-                    write_long(out, entry.length() as i64);
-                }
-                for item in offset..offset + length {
-                    items.encode(item, out)?;
-                }
-                write_long(out, 0);
-                Ok(())
+                write_items(out, entry, |item, out| items.encode(item, out))
             }),
             Values::Map {
                 rows,
@@ -564,44 +585,64 @@ impl<'a> ColumnReader<'a> {
                 key,
                 value,
             } => self.write(rows.get(row)?, out, |out, entry| {
-                let (offset, length) = entry_range(entry)?;
-                if length > 0 {
-                    write_long(out, entry.length() as i64);
-                }
-                for item in offset..offset + length {
+                write_items(out, entry, |item, out| {
                     if entries.is_null(item)? {
                         return Err(non_nullable_error("STRUCT"));
                     }
                     key.encode(item, out)?;
-                    value.encode(item, out)?;
-                }
-                write_long(out, 0);
-                Ok(())
+                    value.encode(item, out)
+                })
             }),
             Values::Enum(values) => self.write(values.get(row)?, out, |out, index| {
-                write_long(out, i64::from(index));
+                out.write_long(i64::from(index));
                 Ok(())
             }),
             Values::Union {
                 rows,
                 tags,
                 members,
-            } => {
-                let tag = match tags.get(row)? {
-                    Some(tag) if !rows.is_null(row)? => *tag,
-                    _ => return self.write_null(out),
-                };
-                let member = members.get(usize::from(tag)).ok_or_else(|| {
-                    internal(format!(
-                        "UNION tag {tag} beyond the {} members",
-                        members.len()
-                    ))
-                })?;
-                write_long(out, i64::from(tag) + i64::from(self.encoder.nullable));
-                member.encode(row, out)
-            }
+            } => self.encode_union(rows, tags, members, row, out),
         }
     }
+
+    fn encode_union(
+        &self,
+        rows: &VectorReader<'_, Union>,
+        tags: &VectorReader<'_, u8>,
+        members: &[ColumnReader<'_>],
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let tag = match tags.get(row)? {
+            Some(tag) if !rows.is_null(row)? => *tag,
+            _ => return self.write_null(out),
+        };
+        let member = members.get(usize::from(tag)).ok_or_else(|| {
+            internal(format!(
+                "UNION tag {tag} beyond the {} members",
+                members.len()
+            ))
+        })?;
+        out.write_long(i64::from(tag) + i64::from(self.encoder.nullable));
+        member.encode(row, out)
+    }
+}
+
+// An array or map is one block of all its items, then the empty block that ends it.
+fn write_items(
+    out: &mut Vec<u8>,
+    entry: ListIndex,
+    mut write_item: impl FnMut(usize, &mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let (offset, length) = entry_range(entry)?;
+    if length > 0 {
+        out.write_long(entry.length() as i64);
+    }
+    for item in offset..offset + length {
+        write_item(item, out)?;
+    }
+    out.write_long(0);
+    Ok(())
 }
 
 fn entry_range(entry: ListIndex) -> Result<(usize, usize)> {

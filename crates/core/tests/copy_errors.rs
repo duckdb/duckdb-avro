@@ -1,28 +1,9 @@
 //! `COPY ... TO (FORMAT AVRO)`: the errors of invalid statements, options and data.
 
-use std::path::PathBuf;
+mod common;
 
-use duckdb_neo::{
-    Parameters, Result,
-    connection::Connection,
-    environment::{Environment, StorageLocation},
-    error::DuckDBError,
-};
-
-fn connect() -> Result<Connection> {
-    let conn = Environment::new()?
-        .open(StorageLocation::InMemory)?
-        .connect()?;
-    avro_core::copy::copy_function().register(&conn)?;
-    Ok(conn)
-}
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("avro_copy_errors_{}_{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use common::{connect, test_dir};
+use duckdb_neo::{Parameters, Result, connection::Connection, error::DuckDBError};
 
 fn copy_error(
     conn: &Connection,
@@ -35,10 +16,7 @@ fn copy_error(
         "COPY ({query}) TO '{}' ({options})",
         target.to_str().unwrap()
     );
-    match conn.execute(sql.as_str(), Parameters::None) {
-        Ok(_) => panic!("expected an error from {sql}"),
-        Err(error) => error,
-    }
+    error_of(conn, &sql)
 }
 
 #[track_caller]
@@ -363,15 +341,9 @@ fn invalid_field_ids() -> Result<()> {
         ),
         (
             "SELECT 1 a",
-            "FIELD_IDS {'a': {'__duckdb_nullable': false}}",
-            DuckDBError::QueryBinder,
-            "Field id of the field is not set",
-        ),
-        (
-            "SELECT {'x': 1} a",
-            "FIELD_IDS {'a': {'x': 2}}",
-            DuckDBError::QueryBinder,
-            "Field id of the field is not set",
+            "FIELD_IDS {'a': {'__duckdb_nullable': 'foo'}}",
+            DuckDBError::InputInvalid,
+            "Failed to cast value:",
         ),
         (
             "SELECT union_value(a := 1)::UNION(a INTEGER, b VARCHAR) u",
@@ -394,6 +366,11 @@ fn null_into_required_field() -> Result<()> {
         (
             "SELECT NULL::INTEGER field1",
             "FIELD_IDS {'field1': {'__duckdb_field_id': 301, '__duckdb_nullable': false}}",
+            "Cannot insert NULL to non-nullable field of type INTEGER",
+        ),
+        (
+            "SELECT NULL::INTEGER field1",
+            "FIELD_IDS {'field1': {'__duckdb_nullable': false}}",
             "Cannot insert NULL to non-nullable field of type INTEGER",
         ),
         (
@@ -435,21 +412,18 @@ fn null_into_required_field() -> Result<()> {
 }
 
 #[test]
-fn decimal_width_is_checked_by_duckdb() -> Result<()> {
+fn decimal_wider_than_38_is_rejected() -> Result<()> {
     let conn = connect()?;
     let dir = test_dir("decimal");
-    let error = copy_error(
-        &conn,
-        &dir,
-        "FROM (VALUES (-1.3::DECIMAL(10000,1)), (NULL)) t(decimal_col)",
-        "FORMAT AVRO",
-    );
-    assert!(
-        error
-            .message
-            .contains("Type \"DECIMAL\" does not accept type parameters"),
-        "{}",
-        error.message
+    assert_error(
+        &copy_error(
+            &conn,
+            &dir,
+            "FROM (VALUES (-1.3::DECIMAL(10000,1)), (NULL)) t(decimal_col)",
+            "FORMAT AVRO",
+        ),
+        DuckDBError::QueryNotImplemented,
+        "Unsupported DECIMAL width 10000: COPY TO Avro writes DECIMAL up to width 38",
     );
     Ok(())
 }
@@ -472,6 +446,7 @@ fn failed_copy_leaves_no_file() -> Result<()> {
 #[test]
 fn write_failure_in_header() -> Result<()> {
     let conn = connect()?;
+
     for _ in 0..3 {
         let error = error_of(
             &conn,
@@ -483,6 +458,7 @@ fn write_failure_in_header() -> Result<()> {
             error.message
         );
     }
+
     let dir = test_dir("after_failure");
     let target = dir.join("after.avro");
     conn.execute(

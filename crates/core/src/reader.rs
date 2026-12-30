@@ -2,8 +2,7 @@
 //! top of it that adds globbing, lists of files, `filename`, `union_by_name`, hive partitioning and the like.
 //!
 //! A file is read into memory and its blocks are indexed at bind time; the scan then hands out a run of consecutive
-//! blocks holding at least a chunk of rows per batch, so
-//! a single file is read by several threads in parallel.
+//! blocks holding at least a chunk of rows per batch, so a single file is read by several threads in parallel.
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -17,12 +16,17 @@ use duckdb_neo::{
     bind_arguments::BindArguments,
     connection::Context,
     data_chunk::DataChunk,
+    data_source::{
+        DataSourceBuilder, DataSourceCallbacks, DataSourceClaimBatchCallbacks,
+        DataSourceInitGlobalCallbacks, DataSourceInitLocalCallbacks, ExecInfo, InitGlobalInfo,
+        InitLocalInfo,
+    },
     logical_type::LogicalTypeID,
     multi_file::MultiFileFunctionBuilder,
     signature::{FunctionParameter, SignatureBuilder},
     table_function::{
-        BindFunctionHandle, BindInfoApi, ExecColumnInfo, InitColumnData, TableClaimBatchCallbacks,
-        TableFunctionBuilder, TableFunctionCallbacks, TableGetBindInfoCallbacks,
+        BindFunctionHandle, BindInfoApi, ColumnIndex, TableFunctionBuilder, TableFunctionCallbacks,
+        TableGetBindInfoCallbacks,
     },
     types::Any,
     vector::Unknown,
@@ -31,10 +35,10 @@ use duckdb_neo::{
 use crate::avro::binary::Decoder;
 use crate::avro::codec::Codec;
 use crate::avro::container::{BlockInfo, FileInfo};
-use crate::decode::{Column, fill_vector, skip};
-use crate::error::{binder, invalid_input};
-use crate::file::{FileArgument, read_file};
-use crate::types::{AvroColumn, AvroType, transform_avro_type, transform_schema};
+use crate::decode::{Column, fill_vector, read_union_branch, skip};
+use crate::error::{binder, internal, invalid_input};
+use crate::file::FileArgument;
+use crate::types::{AvroColumn, AvroKind, AvroType, transform_schema};
 
 const SINGLE_FILE_FUNCTION: &str = "read_single_avro_file";
 const BATCH_ROWS: u64 = 2048;
@@ -54,50 +58,50 @@ pub struct AvroFile {
 
 impl AvroFile {
     fn open(context: &Context, file: &FileArgument) -> Result<AvroFile> {
-        let buffer = read_file(context, file)?;
+        let buffer = file.read(context)?;
         let info = FileInfo::parse(&buffer)?;
         let schema = &info.schema;
-        let root_name = match schema.node(schema.root()) {
-            crate::avro::schema::Node::Record { name, .. }
-            | crate::avro::schema::Node::Enum { name, .. }
-            | crate::avro::schema::Node::Fixed { name, .. } => name.clone(),
-            _ => "avro_schema".to_owned(),
-        };
+        let root_name = schema
+            .node(schema.root())
+            .name_and_namespace()
+            .map_or("avro_schema", |(name, _)| name)
+            .to_owned();
         let avro_type = transform_schema(schema, schema.root())?;
-        let root = transform_avro_type(context, &root_name, &avro_type)?;
+        let root = avro_type.to_column(context, &root_name)?;
         let root_is_struct = root.logical_type.id()? == LogicalTypeID::Struct;
         let columns = if root_is_struct {
             root.children
         } else {
             vec![root]
         };
-        let mut batches = Vec::new();
-        let mut start = 0;
-        let mut rows = 0;
-        for (index, block) in info.blocks.iter().enumerate() {
-            rows += block.object_count;
-            if rows >= BATCH_ROWS {
-                batches.push(start..index + 1);
-                start = index + 1;
-                rows = 0;
-            }
-        }
-        if start < info.blocks.len() {
-            batches.push(start..info.blocks.len());
-        }
+        let batches = group_blocks(&info.blocks);
         Ok(AvroFile {
-            batches,
             buffer,
             info,
             avro_type: Arc::new(avro_type),
             root_is_struct,
             columns,
+            batches,
         })
     }
+}
 
-    fn batch_count(&self) -> usize {
-        self.batches.len()
+fn group_blocks(blocks: &[BlockInfo]) -> Vec<Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut rows = 0;
+    for (index, block) in blocks.iter().enumerate() {
+        rows += block.object_count;
+        if rows >= BATCH_ROWS {
+            batches.push(start..index + 1);
+            start = index + 1;
+            rows = 0;
+        }
     }
+    if start < blocks.len() {
+        batches.push(start..blocks.len());
+    }
+    batches
 }
 
 #[derive(Debug)]
@@ -111,17 +115,6 @@ enum RowReader {
     },
 }
 
-fn root_record(root: &AvroType) -> &AvroType {
-    let mut record = root;
-    while record.kind == crate::types::AvroKind::Union {
-        let branch = record
-            .single_member_branch()
-            .expect("a STRUCT root has one member");
-        record = &record.children[branch].1;
-    }
-    record
-}
-
 impl RowReader {
     fn new(file: &AvroFile, column_ids: &[usize]) -> Result<RowReader> {
         if !file.root_is_struct {
@@ -132,6 +125,7 @@ impl RowReader {
             }
             return Ok(RowReader::Value(Column::new(&file.avro_type)?));
         }
+
         let record = root_record(&file.avro_type);
         let mut fields = vec![None; record.children.len()];
         let mut columns = Vec::with_capacity(column_ids.len());
@@ -173,18 +167,8 @@ impl RowReader {
             } => (root, fields, columns),
         };
         let mut record: &AvroType = root;
-        while record.kind == crate::types::AvroKind::Union {
-            let discriminant = decoder
-                .read_long()
-                .map_err(|e| e.prefixed("Cannot read union discriminant: "))?;
-            let branch = usize::try_from(discriminant)
-                .ok()
-                .filter(|branch| *branch < record.children.len())
-                .ok_or_else(|| {
-                    invalid_input(format!(
-                        "Invalid union discriminant value: ({discriminant})"
-                    ))
-                })?;
+        while record.kind == AvroKind::Union {
+            let branch = read_union_branch(decoder, record.children.len())?;
             record = &record.children[branch].1;
             if record.type_id == LogicalTypeID::SqlNull {
                 columns.iter_mut().for_each(Column::push_null);
@@ -199,6 +183,17 @@ impl RowReader {
         }
         Ok(())
     }
+}
+
+fn root_record(root: &AvroType) -> &AvroType {
+    let mut record = root;
+    while record.kind == AvroKind::Union {
+        let branch = record
+            .single_member_branch()
+            .expect("a STRUCT root has one member");
+        record = &record.children[branch].1;
+    }
+    record
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +214,17 @@ pub struct ScanState {
 }
 
 impl ScanState {
+    fn new(rows: RowReader) -> Self {
+        ScanState {
+            rows,
+            blocks: 0..0,
+            block: None,
+            scratch: Vec::new(),
+            position: 0,
+            rows_read: 0,
+        }
+    }
+
     fn select_block(&mut self, file: &AvroFile, block: &BlockInfo) -> Result<BlockData> {
         if file.info.codec == Codec::Null {
             return Ok(BlockData::File {
@@ -226,6 +232,7 @@ impl ScanState {
                 size: block.size,
             });
         }
+
         let size = file
             .info
             .decode_block(&file.buffer, block, &mut self.scratch)?
@@ -238,19 +245,8 @@ impl ScanState {
         let capacity = output.capacity()?;
         let mut count = 0;
         while count < capacity {
-            let (block, data) = match self.block {
-                Some(selected) => selected,
-                None => {
-                    let Some(index) = self.blocks.next() else {
-                        break;
-                    };
-                    let block = file.info.blocks[index];
-                    let data = self.select_block(file, &block)?;
-                    self.block = Some((block, data));
-                    self.position = 0;
-                    self.rows_read = 0;
-                    (block, data)
-                }
+            let Some((block, data)) = self.current_block(file)? else {
+                break;
             };
             let bytes = match data {
                 BlockData::File { offset, size } => &file.buffer[offset..offset + size],
@@ -278,7 +274,26 @@ impl ScanState {
                 self.block = None;
             }
         }
+        self.fill(output, count)
+    }
 
+    fn current_block(&mut self, file: &AvroFile) -> Result<Option<(BlockInfo, BlockData)>> {
+        if let Some(selected) = self.block {
+            return Ok(Some(selected));
+        }
+
+        let Some(index) = self.blocks.next() else {
+            return Ok(None);
+        };
+        let block = file.info.blocks[index];
+        let data = self.select_block(file, &block)?;
+        self.block = Some((block, data));
+        self.position = 0;
+        self.rows_read = 0;
+        Ok(Some((block, data)))
+    }
+
+    fn fill(&self, output: &mut DataChunk<'_>, count: usize) -> Result<()> {
         for (index, column) in self.rows.columns().iter().enumerate() {
             let mut vector = output.get_vector_at_mut::<Unknown>(index)?;
             vector.set_size(count)?;
@@ -288,14 +303,12 @@ impl ScanState {
     }
 }
 
-/// The table function behind `read_single_avro_file`.
+/// Binds `read_single_avro_file`.
 #[derive(Debug)]
 pub struct AvroScan;
 
 impl TableFunctionCallbacks for AvroScan {
     type BindData = AvroFile;
-    type LocalState = ScanState;
-    type GlobalState = AtomicUsize;
 
     fn bind(
         &self,
@@ -310,51 +323,23 @@ impl TableFunctionCallbacks for AvroScan {
                 "{SINGLE_FILE_FUNCTION} requires a constant file argument"
             ))
         })?;
-        let file = AvroFile::open(context, &FileArgument::parse(&file)?)?;
+        let file = AvroFile::open(context, &FileArgument::try_from(&file)?)?;
+
         for column in &file.columns {
             bind_handle.add_result_column(&column.name, &column.logical_type)?;
         }
         Ok(file)
     }
+}
 
-    fn init_global_state(
-        &self,
-        _context: &Context,
-        _bind_data: &AvroFile,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<AtomicUsize>> {
-        Ok(Some(AtomicUsize::new(0)))
-    }
+/// Reads the batches of blocks of one file, which the threads claim one at a time.
+#[derive(Debug)]
+pub struct AvroScanSource;
 
-    fn max_threads(
-        &self,
-        _context: &Context,
-        bind_data: &AvroFile,
-        _global_state: Option<&AtomicUsize>,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(bind_data.batch_count().max(1)))
-    }
-
-    fn init_local_state(
-        &self,
-        _context: &Context,
-        bind_data: &AvroFile,
-        _global_state: Option<&AtomicUsize>,
-        column_data: InitColumnData<'_>,
-    ) -> Result<Option<ScanState>> {
-        let column_ids = (0..column_data.count()?)
-            .map(|index| column_data.get_column_index(index))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some(ScanState {
-            rows: RowReader::new(bind_data, &column_ids)?,
-            blocks: 0..0,
-            block: None,
-            scratch: Vec::new(),
-            position: 0,
-            rows_read: 0,
-        }))
-    }
+impl DataSourceCallbacks for AvroScanSource {
+    type BindData = AvroFile;
+    type GlobalState = AtomicUsize;
+    type LocalState = ScanState;
 
     fn exec(
         &self,
@@ -363,7 +348,7 @@ impl TableFunctionCallbacks for AvroScan {
         local_state: Option<&mut ScanState>,
         _global_state: Option<&AtomicUsize>,
         output: &mut DataChunk<'_>,
-        _column_info: ExecColumnInfo<'_>,
+        _exec_info: ExecInfo<'_>,
     ) -> Result<()> {
         match local_state {
             Some(state) => state.scan(bind_data, output),
@@ -372,7 +357,41 @@ impl TableFunctionCallbacks for AvroScan {
     }
 }
 
-impl TableClaimBatchCallbacks for AvroScan {
+impl DataSourceInitGlobalCallbacks for AvroScanSource {
+    fn init_global(
+        &self,
+        _context: &Context,
+        bind_data: &AvroFile,
+        info: InitGlobalInfo<'_>,
+    ) -> Result<AtomicUsize> {
+        if let Some(threads) = NonZeroUsize::new(bind_data.batches.len()) {
+            info.set_max_threads(threads)?;
+        }
+        Ok(AtomicUsize::new(0))
+    }
+}
+
+impl DataSourceInitLocalCallbacks for AvroScanSource {
+    fn init_local(
+        &self,
+        _context: &Context,
+        bind_data: &AvroFile,
+        _global_state: Option<&AtomicUsize>,
+        info: InitLocalInfo<'_>,
+    ) -> Result<ScanState> {
+        let column_ids = (0..info.count()?)
+            .map(|index| match info.get_column_index(index)? {
+                ColumnIndex::Declared(column) => Ok(column),
+                ColumnIndex::Virtual(column) => {
+                    Err(internal(format!("Unsupported virtual column {column:?}")))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ScanState::new(RowReader::new(bind_data, &column_ids)?))
+    }
+}
+
+impl DataSourceClaimBatchCallbacks for AvroScanSource {
     fn claim_batch(
         &self,
         _context: &Context,
@@ -438,11 +457,14 @@ impl TableGetBindInfoCallbacks for AvroScan {
 }
 
 /// `read_single_avro_file(file)`, which reads a single file given as a path or as a file struct.
-pub fn single_file_function() -> TableFunctionBuilder<AvroScan> {
+pub fn single_file_function() -> TableFunctionBuilder<AvroScan, AvroScanSource> {
     let signature = SignatureBuilder::new().param(FunctionParameter::new::<Any>("file"));
-    TableFunctionBuilder::new(SINGLE_FILE_FUNCTION, signature, AvroScan)
+    let source = DataSourceBuilder::new(AvroScanSource)
+        .with_init_global()
+        .with_init_local()
+        .with_claim_batch();
+    TableFunctionBuilder::new(SINGLE_FILE_FUNCTION, signature, AvroScan, source)
         .with_projection_pushdown(true)
-        .with_claim_batch()
         .with_get_bind_info()
 }
 

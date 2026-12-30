@@ -8,23 +8,25 @@ fn test_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test")
 }
 
-fn avro_files(dir: &Path, files: &mut Vec<PathBuf>) {
+// The corpus is left out unless the walk starts inside it.
+fn avro_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path == test_dir().join("corpus") {
             continue;
         }
         if path.is_dir() {
-            avro_files(&path, files);
+            files.extend(avro_files(&path));
         } else if path.extension().is_some_and(|ext| ext == "avro") {
             files.push(path);
         }
     }
+    files
 }
 
 fn all_files() -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    avro_files(&test_dir(), &mut files);
+    let mut files = avro_files(&test_dir());
     files.sort();
     files
 }
@@ -34,6 +36,7 @@ fn every_test_file_parses_and_decodes() {
     let files = all_files();
     assert!(files.len() >= 50, "found only {} files", files.len());
     let dir = test_dir();
+
     for required in [
         "iceberg",
         "sql/timestamp_millis.avro",
@@ -63,6 +66,7 @@ fn every_test_file_parses_and_decodes() {
             decoded_bytes += decoded.len();
             objects += block.object_count;
         }
+
         let codec = info.codec.name();
         println!(
             "{}: codec {codec}, {} blocks, {objects} objects, {decoded_bytes} bytes",
@@ -74,18 +78,7 @@ fn every_test_file_parses_and_decodes() {
 
 #[test]
 fn corpus_schemas_render_as_json_that_parses_back() {
-    let mut files = Vec::new();
-    let mut sources = vec![test_dir().join("corpus")];
-    while let Some(dir) = sources.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                sources.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "avro") {
-                files.push(path);
-            }
-        }
-    }
+    let files = avro_files(&test_dir().join("corpus"));
     assert!(files.len() > 1300, "found only {} files", files.len());
     let mut parsed = 0;
     for path in &files {
@@ -106,8 +99,7 @@ fn corpus_schemas_render_as_json_that_parses_back() {
 
 #[test]
 fn iceberg_manifests_keep_metadata_and_field_ids() {
-    let mut iceberg = Vec::new();
-    avro_files(&test_dir().join("iceberg"), &mut iceberg);
+    let iceberg = avro_files(&test_dir().join("iceberg"));
     assert!(!iceberg.is_empty());
     for path in iceberg {
         let data = std::fs::read(&path).unwrap();

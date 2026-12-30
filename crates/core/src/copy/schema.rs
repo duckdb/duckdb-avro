@@ -9,8 +9,10 @@ use duckdb_neo::{
 };
 use serde_json::{Map, Value as Json, json};
 
-use crate::error::{binder, internal, invalid_input, not_implemented};
+use crate::avro::schema::is_avro_identifier;
+use crate::error::{binder, invalid_input, not_implemented};
 use crate::field_ids::{ChildFieldIds, FieldId};
+use crate::logical_type::NestedLogicalType;
 
 /// The child DuckDB adds to a STRUCT without fields; it has no Avro counterpart.
 pub const EMPTY_STRUCT_MARKER: &str = "__duckdb_empty_struct_marker";
@@ -22,45 +24,16 @@ const DECIMAL_BITS_REQUIRED: [u32; 39] = [
 ];
 
 /// The size of the Avro fixed that holds every value of a DECIMAL of `width` digits, sign included.
-pub fn decimal_fixed_size(width: u8) -> Result<usize> {
+pub fn decimal_fixed_size(width: u32) -> Result<usize> {
     DECIMAL_BITS_REQUIRED
-        .get(usize::from(width))
+        .get(width as usize)
         .map(|bits| (bits + 1).div_ceil(8) as usize)
-        .ok_or_else(|| internal(format!("Unsupported DECIMAL width {width}")))
-}
-
-/// The type of the `index`th parameter of a LIST, MAP or STRUCT type.
-pub fn type_param(logical_type: &LogicalType, index: usize) -> Result<LogicalType> {
-    logical_type
-        .get_param(index)?
-        .1
-        .get::<LogicalType>()?
-        .ok_or_else(|| internal("Type parameter is not a type"))
-}
-
-/// The field names and types of a STRUCT type, or the member names and types of a UNION type.
-pub fn struct_children(logical_type: &LogicalType) -> Result<Vec<(String, LogicalType)>> {
-    let mut children = Vec::new();
-    for (name, value) in logical_type.get_params()? {
-        let child_type = value
-            .get::<LogicalType>()?
-            .ok_or_else(|| internal("Type parameter is not a type"))?;
-        children.push((name, child_type));
-    }
-    Ok(children)
-}
-
-/// The symbols of an ENUM type, in dictionary order.
-pub fn enum_symbols(logical_type: &LogicalType) -> Result<Vec<String>> {
-    let mut symbols = Vec::new();
-    for (_, value) in logical_type.get_params()? {
-        symbols.push(
-            value
-                .get::<String>()?
-                .ok_or_else(|| internal("ENUM symbol is not a string"))?,
-        );
-    }
-    Ok(symbols)
+        .ok_or_else(|| {
+            not_implemented(format!(
+                "Unsupported DECIMAL width {width}: COPY TO Avro writes DECIMAL up to width {}",
+                DECIMAL_BITS_REQUIRED.len() - 1
+            ))
+        })
 }
 
 fn avro_type_name(logical_type: &LogicalType) -> Result<&'static str> {
@@ -111,14 +84,9 @@ fn is_named(id: LogicalTypeID) -> bool {
     )
 }
 
-fn is_avro_identifier(name: &str) -> bool {
-    name.bytes()
-        .enumerate()
-        .all(|(index, c)| c.is_ascii_alphabetic() || c == b'_' || (index > 0 && c.is_ascii_digit()))
-}
-
+// An empty name passes here; parsing the generated schema rejects it.
 fn verify_avro_name(name: &str) -> Result<()> {
-    if !is_avro_identifier(name) {
+    if !name.is_empty() && !is_avro_identifier(name) {
         return Err(invalid_input(format!(
             "'{name}' is not a valid Avro identifier\nThe identifier has to match the regex: [A-Za-z_][A-Za-z0-9_]*"
         )));
@@ -127,12 +95,31 @@ fn verify_avro_name(name: &str) -> Result<()> {
 }
 
 fn verify_enum_symbol(symbol: &str) -> Result<()> {
-    if symbol.is_empty() || !is_avro_identifier(symbol) {
+    if !is_avro_identifier(symbol) {
         return Err(invalid_input(format!(
             "'{symbol}' is not a valid Avro enum symbol\nThe symbol has to match the regex: [A-Za-z_][A-Za-z0-9_]*"
         )));
     }
     Ok(())
+}
+
+fn sanitize_field_name(name: &str) -> Result<String> {
+    if name.is_empty() {
+        return Err(invalid_input("Cannot sanitize an empty Avro field name"));
+    }
+    // Iceberg's escaping for ASCII; UTF-8 bytes are escaped too, as Avro identifiers are ASCII only.
+    let mut result = String::with_capacity(name.len());
+    for (index, c) in name.bytes().enumerate() {
+        if c.is_ascii_alphabetic() || c == b'_' || (index > 0 && c.is_ascii_digit()) {
+            result.push(char::from(c));
+        } else if c.is_ascii_digit() {
+            result.push('_');
+            result.push(char::from(c));
+        } else {
+            result.push_str(&format!("_x{c:X}"));
+        }
+    }
+    Ok(result)
 }
 
 fn make_nullable(avro_type: Json) -> Json {
@@ -182,16 +169,10 @@ impl<'a> SchemaGenerator<'a> {
         verify_avro_name(&root_name)?;
         self.named_schemas.insert(root_name.clone());
         let field_ids = std::mem::take(&mut self.field_ids);
-        let mut field_names = HashMap::new();
-        let mut fields = Vec::with_capacity(self.names.len());
-        for (name, logical_type) in self.names.iter().zip(self.types) {
-            fields.push(self.struct_field(
-                name,
-                logical_type,
-                field_ids.find(name),
-                &mut field_names,
-            )?);
-        }
+        let columns = self.names.iter().zip(self.types);
+        let fields = self.record_fields(
+            columns.map(|(name, logical_type)| (name.as_str(), logical_type, field_ids.find(name))),
+        )?;
         let root = json!({"type": "record", "name": root_name, "fields": fields});
         Ok(root.to_string())
     }
@@ -214,21 +195,14 @@ impl<'a> SchemaGenerator<'a> {
         Ok(self.unique_name(&name))
     }
 
-    fn set_name(
-        &mut self,
-        object: &mut Map<String, Json>,
-        base: &str,
-        preset: Option<&str>,
-    ) -> Result<()> {
-        let name = match preset {
+    fn type_name(&mut self, base: &str, preset: Option<&str>) -> Result<String> {
+        match preset {
             Some(preset) => {
                 verify_avro_name(preset)?;
-                self.unique_name(preset)
+                Ok(self.unique_name(preset))
             }
-            None => self.generate_name(base)?,
-        };
-        object.insert("name".to_owned(), Json::from(name));
-        Ok(())
+            None => self.generate_name(base),
+        }
     }
 
     fn record(
@@ -237,28 +211,47 @@ impl<'a> SchemaGenerator<'a> {
         field_id: Option<&FieldId>,
         preset_name: Option<&str>,
     ) -> Result<Json> {
-        let mut field_names = HashMap::new();
-        let mut fields = Vec::with_capacity(children.len());
-        for (name, child_type) in children {
-            if name == EMPTY_STRUCT_MARKER {
-                continue;
-            }
-            fields.push(self.struct_field(
-                name,
-                child_type,
-                child_field_id(field_id, name),
-                &mut field_names,
-            )?);
-        }
+        let fields = self.record_fields(
+            children
+                .iter()
+                .filter(|(name, _)| name != EMPTY_STRUCT_MARKER)
+                .map(|(name, child_type)| {
+                    (name.as_str(), child_type, child_field_id(field_id, name))
+                }),
+        )?;
         let mut object = Map::new();
         object.insert("type".to_owned(), Json::from("record"));
         object.insert("fields".to_owned(), Json::from(fields));
-        self.set_name(&mut object, "record", preset_name)?;
+        let name = self.type_name("record", preset_name)?;
+        object.insert("name".to_owned(), Json::from(name));
         Ok(Json::Object(object))
     }
 
+    fn record_fields<'f>(
+        &mut self,
+        fields: impl Iterator<Item = (&'f str, &'f LogicalType, Option<&'f FieldId>)>,
+    ) -> Result<Vec<Json>> {
+        let mut sanitized_names = HashMap::new();
+        let mut result = Vec::new();
+        for (name, logical_type, field_id) in fields {
+            let output_name = if self.sanitize_field_names {
+                let sanitized = sanitize_field_name(name)?;
+                if let Some(existing) = sanitized_names.insert(sanitized.clone(), name) {
+                    return Err(binder(format!(
+                        "SANITIZE_FIELD_NAMES maps both '{existing}' and '{name}' to '{sanitized}' in the same Avro record"
+                    )));
+                }
+                sanitized
+            } else {
+                name.to_owned()
+            };
+            result.push(self.struct_field(output_name, logical_type, field_id)?);
+        }
+        Ok(result)
+    }
+
     fn union(&mut self, logical_type: &LogicalType, field_id: Option<&FieldId>) -> Result<Json> {
-        let members = struct_children(logical_type)?;
+        let members = logical_type.struct_children()?;
         let mut branches = Vec::with_capacity(members.len());
         // Avro tells the branches of a union apart by type, and named types by name.
         let mut unnamed_members: HashMap<&str, &str> = HashMap::new();
@@ -297,146 +290,135 @@ impl<'a> SchemaGenerator<'a> {
     ) -> Result<Json> {
         let avro_type = avro_type_name(logical_type)?;
         let id = logical_type.id()?;
-        let mut object = Map::new();
-        object.insert("type".to_owned(), Json::from(avro_type));
-        match id {
+        let mut object = match id {
             LogicalTypeID::Struct => {
-                return self.record(&struct_children(logical_type)?, field_id, preset_name);
+                return self.record(&logical_type.struct_children()?, field_id, preset_name);
             }
             LogicalTypeID::Union => return self.union(logical_type, field_id),
-            LogicalTypeID::Enum => {
-                let symbols = enum_symbols(logical_type)?;
-                for symbol in &symbols {
-                    verify_enum_symbol(symbol)?;
-                }
-                object.insert("symbols".to_owned(), Json::from(symbols));
-            }
-            LogicalTypeID::List => {
-                let child_type = type_param(logical_type, 0)?;
-                let element_field_id = child_field_id(field_id, "list");
-                let element_name = match element_field_id {
-                    Some(element) if child_type.id()? == LogicalTypeID::Struct => {
-                        Some(format!("r{}", element.field_id()?))
-                    }
-                    _ => None,
-                };
-                let mut items =
-                    self.json_type(&child_type, element_field_id, element_name.as_deref())?;
-                if element_field_id.is_none_or(|element| element.nullable) {
-                    items = make_nullable(items);
-                }
-                object.insert("items".to_owned(), items);
-                if let Some(element) = element_field_id {
-                    object.insert("element-id".to_owned(), Json::from(element.field_id()?));
-                }
-            }
-            LogicalTypeID::Map => {
-                object.insert("logicalType".to_owned(), Json::from("map"));
-                let entries = [
-                    ("key".to_owned(), type_param(logical_type, 0)?),
-                    ("value".to_owned(), type_param(logical_type, 1)?),
-                ];
-                let entries_name = match (
-                    child_field_id(field_id, "key"),
-                    child_field_id(field_id, "value"),
-                ) {
-                    (Some(key), Some(value)) => {
-                        Some(format!("k{}_v{}", key.field_id()?, value.field_id()?))
-                    }
-                    _ => None,
-                };
-                let items = self.record(&entries, field_id, entries_name.as_deref())?;
-                object.insert("items".to_owned(), items);
-            }
-            LogicalTypeID::Decimal => {
-                let signature = DecimalSignature::from_logical_type(logical_type)?;
-                object.insert("logicalType".to_owned(), Json::from("decimal"));
-                object.insert("scale".to_owned(), Json::from(signature.scale));
-                object.insert("precision".to_owned(), Json::from(signature.width));
-                object.insert(
-                    "size".to_owned(),
-                    Json::from(decimal_fixed_size(signature.width)?),
-                );
-            }
-            LogicalTypeID::Uuid => {
-                object.insert("logicalType".to_owned(), Json::from("uuid"));
-                object.insert("size".to_owned(), Json::from(16));
-            }
+            LogicalTypeID::Enum => enum_members(logical_type)?,
+            LogicalTypeID::List => self.list_members(logical_type, field_id)?,
+            LogicalTypeID::Map => self.map_members(logical_type, field_id)?,
+            LogicalTypeID::Decimal => decimal_members(logical_type)?,
+            LogicalTypeID::Uuid => members([
+                ("logicalType", Json::from("uuid")),
+                ("size", Json::from(16)),
+            ]),
             _ => match temporal_logical_type(id) {
-                Some(temporal) => {
-                    object.insert("logicalType".to_owned(), Json::from(temporal));
-                    if matches!(
-                        id,
-                        LogicalTypeID::TimestampTz | LogicalTypeID::TimestampTzNs
-                    ) {
-                        object.insert("adjust-to-utc".to_owned(), Json::from(true));
-                    }
-                }
+                Some(temporal) => temporal_members(id, temporal),
                 None => return Ok(Json::from(avro_type)),
             },
-        }
+        };
+        object.insert("type".to_owned(), Json::from(avro_type));
         if is_named(id) {
-            self.set_name(&mut object, avro_type, preset_name)?;
+            let name = self.type_name(avro_type, preset_name)?;
+            object.insert("name".to_owned(), Json::from(name));
         }
         Ok(Json::Object(object))
     }
 
-    fn sanitize_field_name(
-        &self,
-        name: &str,
-        field_names: &mut HashMap<String, String>,
-    ) -> Result<String> {
-        if !self.sanitize_field_names {
-            return Ok(name.to_owned());
+    fn list_members(
+        &mut self,
+        logical_type: &LogicalType,
+        field_id: Option<&FieldId>,
+    ) -> Result<Map<String, Json>> {
+        let child_type = logical_type.type_param(0)?;
+        let element_field_id = child_field_id(field_id, "list");
+        let element_id = element_field_id.and_then(|element| element.id);
+        let element_name = match element_id {
+            Some(id) if child_type.id()? == LogicalTypeID::Struct => Some(format!("r{id}")),
+            _ => None,
+        };
+        let mut items = self.json_type(&child_type, element_field_id, element_name.as_deref())?;
+        if element_field_id.is_none_or(|element| element.nullable) {
+            items = make_nullable(items);
         }
-        if name.is_empty() {
-            return Err(invalid_input("Cannot sanitize an empty Avro field name"));
+
+        let mut object = members([("items", items)]);
+        if let Some(id) = element_id {
+            object.insert("element-id".to_owned(), Json::from(id));
         }
-        // Iceberg's escaping for ASCII; UTF-8 bytes are escaped too, as Avro identifiers are ASCII only.
-        let mut result = String::with_capacity(name.len());
-        for (index, c) in name.bytes().enumerate() {
-            if c.is_ascii_alphabetic() || c == b'_' || (index > 0 && c.is_ascii_digit()) {
-                result.push(char::from(c));
-            } else if c.is_ascii_digit() {
-                result.push('_');
-                result.push(char::from(c));
-            } else {
-                result.push_str(&format!("_x{c:X}"));
-            }
-        }
-        if let Some(existing) = field_names.get(&result) {
-            return Err(binder(format!(
-                "SANITIZE_FIELD_NAMES maps both '{existing}' and '{name}' to '{result}' in the same Avro record"
-            )));
-        }
-        field_names.insert(result.clone(), name.to_owned());
-        Ok(result)
+        Ok(object)
+    }
+
+    fn map_members(
+        &mut self,
+        logical_type: &LogicalType,
+        field_id: Option<&FieldId>,
+    ) -> Result<Map<String, Json>> {
+        let entries = [
+            ("key".to_owned(), logical_type.type_param(0)?),
+            ("value".to_owned(), logical_type.type_param(1)?),
+        ];
+        let entry_id = |name| child_field_id(field_id, name).and_then(|entry| entry.id);
+        let entries_name = match (entry_id("key"), entry_id("value")) {
+            (Some(key), Some(value)) => Some(format!("k{key}_v{value}")),
+            _ => None,
+        };
+        let items = self.record(&entries, field_id, entries_name.as_deref())?;
+        Ok(members([
+            ("logicalType", Json::from("map")),
+            ("items", items),
+        ]))
     }
 
     fn struct_field(
         &mut self,
-        name: &str,
+        output_name: String,
         logical_type: &LogicalType,
         field_id: Option<&FieldId>,
-        field_names: &mut HashMap<String, String>,
     ) -> Result<Json> {
-        let output_name = self.sanitize_field_name(name, field_names)?;
-        let schema_name = match field_id {
-            Some(field_id) if logical_type.id()? == LogicalTypeID::Struct => {
-                format!("r{}", field_id.field_id()?)
-            }
+        let id = field_id.and_then(|field_id| field_id.id);
+        let schema_name = match id {
+            Some(id) if logical_type.id()? == LogicalTypeID::Struct => format!("r{id}"),
             _ => output_name.clone(),
         };
         let mut field_type = self.json_type(logical_type, field_id, Some(&schema_name))?;
         if field_id.is_none_or(|field_id| field_id.nullable) {
             field_type = make_nullable(field_type);
         }
+
         let mut field = Map::new();
         field.insert("type".to_owned(), field_type);
-        if let Some(field_id) = field_id {
-            field.insert("field-id".to_owned(), Json::from(field_id.field_id()?));
+        if let Some(id) = id {
+            field.insert("field-id".to_owned(), Json::from(id));
         }
         field.insert("name".to_owned(), Json::from(output_name));
         Ok(Json::Object(field))
     }
+}
+
+fn members<const N: usize>(members: [(&str, Json); N]) -> Map<String, Json> {
+    members
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
+fn enum_members(logical_type: &LogicalType) -> Result<Map<String, Json>> {
+    let symbols = logical_type.enum_symbols()?;
+    for symbol in &symbols {
+        verify_enum_symbol(symbol)?;
+    }
+    Ok(members([("symbols", Json::from(symbols))]))
+}
+
+fn decimal_members(logical_type: &LogicalType) -> Result<Map<String, Json>> {
+    let signature = DecimalSignature::from_logical_type(logical_type)?;
+    Ok(members([
+        ("logicalType", Json::from("decimal")),
+        ("scale", Json::from(signature.scale)),
+        ("precision", Json::from(signature.width)),
+        ("size", Json::from(decimal_fixed_size(signature.width)?)),
+    ]))
+}
+
+fn temporal_members(id: LogicalTypeID, temporal: &str) -> Map<String, Json> {
+    let mut object = members([("logicalType", Json::from(temporal))]);
+    if matches!(
+        id,
+        LogicalTypeID::TimestampTz | LogicalTypeID::TimestampTzNs
+    ) {
+        object.insert("adjust-to-utc".to_owned(), Json::from(true));
+    }
+    object
 }

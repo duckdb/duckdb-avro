@@ -7,4 +7,4 @@ pub mod container;
 pub mod error;
 pub mod schema;
 
-pub use error::{AvroError, Result};
+pub use error::{AvroError, PrefixError, Result};

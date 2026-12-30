@@ -15,12 +15,11 @@ use duckdb_neo::{
         CopyFunctionBuilder, CopyToBindInfo, CopyToFunctionCallbacks, CopyToStatistics,
         CopyToStatisticsCallbacks,
     },
-    logical_type::LogicalTypeID,
+    logical_type::{LogicalType, LogicalTypeID},
     value::Value,
-    vector::Unknown,
 };
 
-use self::encoder::{ColumnEncoder, ColumnReader, column_encoders, flatten_chunk};
+use self::encoder::{ColumnEncoder, column_encoders};
 use self::schema::SchemaGenerator;
 use self::writer::AvroFileWriter;
 use crate::avro::codec::Codec;
@@ -31,12 +30,6 @@ use crate::field_ids::parse_field_ids;
 struct CopyOptions {
     options: Vec<(String, Value)>,
     recognized: Vec<bool>,
-}
-
-fn is_bare(value: &Value) -> Result<bool> {
-    Ok(!value.is_null()?
-        && value.logical_type()?.id()? == LogicalTypeID::Boolean
-        && value.get::<bool>()? == Some(true))
 }
 
 impl CopyOptions {
@@ -91,6 +84,72 @@ impl CopyOptions {
             unrecognized.join(", ")
         )))
     }
+
+    fn parse_metadata(&mut self) -> Result<Vec<(String, String)>> {
+        let Some(value) = self.find_with_value("METADATA")? else {
+            return Ok(Vec::new());
+        };
+        let logical_type = value.logical_type()?;
+        if logical_type.id()? != LogicalTypeID::Struct {
+            return Err(invalid_input(
+                "'METADATA' is expected to be provided as a STRUCT of key-value string metadata",
+            ));
+        }
+
+        let mut metadata = Vec::new();
+        for (index, (key, _)) in logical_type.get_params()?.into_iter().enumerate() {
+            // The format reserves the `avro.` keys, and the header already holds the schema and the codec.
+            if key.starts_with("avro.") {
+                return Err(invalid_input(format!(
+                    "Avro metadata key '{key}' is reserved"
+                )));
+            }
+            metadata.push((key, value.get_child(index)?.dbg_string()?));
+        }
+        Ok(metadata)
+    }
+
+    fn parse_root_name(&mut self) -> Result<Option<String>> {
+        let Some(value) = self.find_with_value("ROOT_NAME")? else {
+            return Ok(None);
+        };
+        let root_name = varchar_option(value)?.ok_or_else(|| {
+            invalid_input(
+                "'ROOT_NAME' is expected to be provided as VARCHAR, this is used for the name of the top level 'record'",
+            )
+        })?;
+        Ok(Some(root_name))
+    }
+
+    fn parse_sanitize_field_names(&mut self) -> Result<Option<bool>> {
+        let Some(value) = self.find("SANITIZE_FIELD_NAMES") else {
+            return Ok(None);
+        };
+        let sanitize = match value.logical_type()?.id()? {
+            LogicalTypeID::Boolean => value.get::<bool>()?,
+            _ => None,
+        };
+        let sanitize = sanitize.ok_or_else(|| {
+            invalid_input("SANITIZE_FIELD_NAMES requires a non-NULL BOOLEAN value")
+        })?;
+        Ok(Some(sanitize))
+    }
+
+    fn parse_codec(&mut self) -> Result<String> {
+        let Some(value) = self.find_with_value("CODEC")? else {
+            return Ok(String::new());
+        };
+        let codec = varchar_option(value)?.ok_or_else(|| {
+            invalid_input("'CODEC' is expected to be provided as VARCHAR (e.g. 'deflate', 'null')")
+        })?;
+        Ok(codec.to_ascii_lowercase())
+    }
+}
+
+fn is_bare(value: &Value) -> Result<bool> {
+    Ok(!value.is_null()?
+        && value.logical_type()?.id()? == LogicalTypeID::Boolean
+        && value.get::<bool>()? == Some(true))
 }
 
 fn varchar_option(value: &Value) -> Result<Option<String>> {
@@ -98,39 +157,6 @@ fn varchar_option(value: &Value) -> Result<Option<String>> {
         return Ok(None);
     }
     value.get::<String>()
-}
-
-fn parse_metadata(options: &mut CopyOptions) -> Result<Vec<(String, String)>> {
-    let Some(value) = options.find_with_value("METADATA")? else {
-        return Ok(Vec::new());
-    };
-    let logical_type = value.logical_type()?;
-    if logical_type.id()? != LogicalTypeID::Struct {
-        return Err(invalid_input(
-            "'METADATA' is expected to be provided as a STRUCT of key-value string metadata",
-        ));
-    }
-    let mut metadata = Vec::new();
-    for (index, (key, _)) in logical_type.get_params()?.into_iter().enumerate() {
-        // The format reserves the `avro.` keys, and the header already holds the schema and the codec.
-        if key.starts_with("avro.") {
-            return Err(invalid_input(format!(
-                "Avro metadata key '{key}' is reserved"
-            )));
-        }
-        metadata.push((key, value.get_child(index)?.dbg_string()?));
-    }
-    Ok(metadata)
-}
-
-fn parse_codec(options: &mut CopyOptions) -> Result<String> {
-    let Some(value) = options.find_with_value("CODEC")? else {
-        return Ok(String::new());
-    };
-    let codec = varchar_option(value)?.ok_or_else(|| {
-        invalid_input("'CODEC' is expected to be provided as VARCHAR (e.g. 'deflate', 'null')")
-    })?;
-    Ok(codec.to_ascii_lowercase())
 }
 
 /// What a bound `COPY ... TO (FORMAT AVRO)` writes.
@@ -142,7 +168,7 @@ pub struct AvroCopyBindData {
     columns: Vec<ColumnEncoder>,
 }
 
-fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindData> {
+fn bound_columns(bind_info: &CopyToBindInfo) -> Result<(Vec<String>, Vec<LogicalType>)> {
     let mut names = Vec::new();
     let mut types = Vec::new();
     for index in 0..bind_info.column_count()? {
@@ -150,33 +176,29 @@ fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindDat
         names.push(name.to_owned());
         types.push(logical_type);
     }
+    Ok((names, types))
+}
+
+fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindData> {
+    let (names, types) = bound_columns(bind_info)?;
 
     let mut options = CopyOptions::new(bind_info)?;
-    let metadata = parse_metadata(&mut options)?;
+    let metadata = options.parse_metadata()?;
 
     let mut generator = SchemaGenerator::new(&names, &types);
     if let Some(value) = options.find_with_value("FIELD_IDS")? {
         generator.field_ids = parse_field_ids(context, value, &names, &types)?;
     }
-    if let Some(value) = options.find_with_value("ROOT_NAME")? {
-        generator.root_name = varchar_option(value)?.ok_or_else(|| {
-            invalid_input(
-                "'ROOT_NAME' is expected to be provided as VARCHAR, this is used for the name of the top level 'record'",
-            )
-        })?;
+    if let Some(root_name) = options.parse_root_name()? {
+        generator.root_name = root_name;
     }
-    if let Some(value) = options.find("SANITIZE_FIELD_NAMES") {
-        let sanitize = match value.logical_type()?.id()? {
-            LogicalTypeID::Boolean => value.get::<bool>()?,
-            _ => None,
-        };
-        generator.sanitize_field_names = sanitize.ok_or_else(|| {
-            invalid_input("SANITIZE_FIELD_NAMES requires a non-NULL BOOLEAN value")
-        })?;
+    if let Some(sanitize) = options.parse_sanitize_field_names()? {
+        generator.sanitize_field_names = sanitize;
     }
+
     let schema_json = generator.generate()?;
 
-    let codec_name = parse_codec(&mut options)?;
+    let codec_name = options.parse_codec()?;
     options.verify_all_recognized()?;
 
     // Parsing validates the generated schema (e.g. its identifiers) and renders it the way files store it.
@@ -184,7 +206,7 @@ fn bind(context: &Context, bind_info: &CopyToBindInfo) -> Result<AvroCopyBindDat
     let codec = if codec_name.is_empty() {
         Codec::Null
     } else {
-        Codec::from_name(&codec_name)?
+        codec_name.parse::<Codec>()?
     };
     Ok(AvroCopyBindData {
         schema_json: schema.to_json(),
@@ -207,36 +229,6 @@ impl AvroCopyInitData {
             .lock()
             .map_err(|_| internal("The Avro file writer failed while writing"))
     }
-}
-
-fn write_rows(
-    context: &Context,
-    columns: &[ColumnEncoder],
-    writer: &mut AvroFileWriter,
-    input: &ColumnDataCollection<'_>,
-) -> Result<()> {
-    let mut scan = input.to_scan(context)?;
-    let mut row = Vec::new();
-    while let Some(mut chunk) = scan.next_chunk_mut()? {
-        flatten_chunk(&mut chunk)?;
-        let mut readers = Vec::with_capacity(columns.len());
-        for (index, column) in columns.iter().enumerate() {
-            readers.push(ColumnReader::new(
-                column,
-                chunk.get_vector_at::<Unknown>(index)?,
-            )?);
-        }
-        let row_count = chunk.row_count()?;
-        for index in 0..row_count {
-            row.clear();
-            for reader in &readers {
-                reader.encode(index, &mut row)?;
-            }
-            writer.append_row(&row);
-        }
-        writer.finish_chunk(row_count)?;
-    }
-    Ok(())
 }
 
 /// The `avro` format of `COPY ... TO`.
@@ -290,7 +282,7 @@ impl CopyToFunctionCallbacks for AvroCopy {
         _batch_data: &mut Self::BatchData,
     ) -> Result<()> {
         let mut writer = init_data.lock()?;
-        write_rows(context, &bind_data.columns, &mut writer, input)
+        writer.write_rows(context, &bind_data.columns, input)
     }
 
     fn finalize(
