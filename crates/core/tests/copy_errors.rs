@@ -341,15 +341,9 @@ fn invalid_field_ids() -> Result<()> {
         ),
         (
             "SELECT 1 a",
-            "FIELD_IDS {'a': {'__duckdb_nullable': false}}",
-            DuckDBError::QueryBinder,
-            "Field id of the field is not set",
-        ),
-        (
-            "SELECT {'x': 1} a",
-            "FIELD_IDS {'a': {'x': 2}}",
-            DuckDBError::QueryBinder,
-            "Field id of the field is not set",
+            "FIELD_IDS {'a': {'__duckdb_nullable': 'foo'}}",
+            DuckDBError::InputInvalid,
+            "Failed to cast value:",
         ),
         (
             "SELECT union_value(a := 1)::UNION(a INTEGER, b VARCHAR) u",
@@ -372,6 +366,11 @@ fn null_into_required_field() -> Result<()> {
         (
             "SELECT NULL::INTEGER field1",
             "FIELD_IDS {'field1': {'__duckdb_field_id': 301, '__duckdb_nullable': false}}",
+            "Cannot insert NULL to non-nullable field of type INTEGER",
+        ),
+        (
+            "SELECT NULL::INTEGER field1",
+            "FIELD_IDS {'field1': {'__duckdb_nullable': false}}",
             "Cannot insert NULL to non-nullable field of type INTEGER",
         ),
         (

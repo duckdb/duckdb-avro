@@ -15,30 +15,13 @@ use crate::logical_type::{NestedLogicalType, param_type};
 const DUCKDB_FIELD_ID: &str = "__duckdb_field_id";
 const DUCKDB_NULLABLE_ID: &str = "__duckdb_nullable";
 
-/// The field id of one column or nested field, and those of its children.
+/// The field id of one column or nested field, and those of its children. A field that is only listed for its
+/// nullability or its children has no id.
 #[derive(Debug)]
 pub struct FieldId {
-    id: Option<i32>,
+    pub id: Option<i32>,
     pub nullable: bool,
     pub children: ChildFieldIds,
-}
-
-impl Default for FieldId {
-    fn default() -> Self {
-        Self {
-            id: None,
-            nullable: true,
-            children: ChildFieldIds::default(),
-        }
-    }
-}
-
-impl FieldId {
-    /// The id; a field that is only listed for the ids of its children has none, which is an error here.
-    pub fn field_id(&self) -> Result<i32> {
-        self.id
-            .ok_or_else(|| binder("Field id of the field is not set"))
-    }
 }
 
 /// The field ids of the children of a column (or of the columns), keyed by lowercase name.
@@ -188,12 +171,7 @@ impl FieldIdParser<'_> {
 
             let col_type = column_type(name_to_type, &col_name)?;
             let entry = FieldIdEntry::read(field_ids_value, index)?;
-            let mut field_id = match &entry.field_id {
-                Some(field_id_value) => {
-                    self.field_id(field_id_value, entry.nullable.as_ref(), &col_name)?
-                }
-                None => FieldId::default(),
-            };
+            let mut field_id = self.field_id(&entry, &col_name)?;
             if entry.has_children {
                 if !matches!(
                     col_type.id()?,
@@ -212,33 +190,27 @@ impl FieldIdParser<'_> {
         Ok(field_ids)
     }
 
-    fn field_id(
-        &mut self,
-        field_id_value: &Value,
-        nullable_value: Option<&Value>,
-        col_name: &str,
-    ) -> Result<FieldId> {
-        let id = non_null(
-            field_id_value
-                .cast(self.context, &self.integer)?
-                .get::<i32>()?,
-            col_name,
-        )?;
-        if !self.unique_field_ids.insert(id) {
-            return Err(binder(format!(
-                "Duplicate field_id {id} found in FIELD_IDS"
-            )));
-        }
-
+    fn field_id(&mut self, entry: &FieldIdEntry, col_name: &str) -> Result<FieldId> {
         let mut field_id = FieldId {
-            id: Some(id),
-            ..FieldId::default()
+            id: None,
+            nullable: true,
+            children: ChildFieldIds::default(),
         };
-        if let Some(nullable_value) = nullable_value {
+        if let Some(value) = &entry.field_id {
+            let id = non_null(
+                value.cast(self.context, &self.integer)?.get::<i32>()?,
+                col_name,
+            )?;
+            if !self.unique_field_ids.insert(id) {
+                return Err(binder(format!(
+                    "Duplicate field_id {id} found in FIELD_IDS"
+                )));
+            }
+            field_id.id = Some(id);
+        }
+        if let Some(value) = &entry.nullable {
             field_id.nullable = non_null(
-                nullable_value
-                    .cast(self.context, &self.boolean)?
-                    .get::<bool>()?,
+                value.cast(self.context, &self.boolean)?.get::<bool>()?,
                 col_name,
             )?;
         }

@@ -323,10 +323,9 @@ impl<'a> SchemaGenerator<'a> {
     ) -> Result<Map<String, Json>> {
         let child_type = logical_type.type_param(0)?;
         let element_field_id = child_field_id(field_id, "list");
-        let element_name = match element_field_id {
-            Some(element) if child_type.id()? == LogicalTypeID::Struct => {
-                Some(format!("r{}", element.field_id()?))
-            }
+        let element_id = element_field_id.and_then(|element| element.id);
+        let element_name = match element_id {
+            Some(id) if child_type.id()? == LogicalTypeID::Struct => Some(format!("r{id}")),
             _ => None,
         };
         let mut items = self.json_type(&child_type, element_field_id, element_name.as_deref())?;
@@ -335,8 +334,8 @@ impl<'a> SchemaGenerator<'a> {
         }
 
         let mut object = members([("items", items)]);
-        if let Some(element) = element_field_id {
-            object.insert("element-id".to_owned(), Json::from(element.field_id()?));
+        if let Some(id) = element_id {
+            object.insert("element-id".to_owned(), Json::from(id));
         }
         Ok(object)
     }
@@ -350,13 +349,9 @@ impl<'a> SchemaGenerator<'a> {
             ("key".to_owned(), logical_type.type_param(0)?),
             ("value".to_owned(), logical_type.type_param(1)?),
         ];
-        let entries_name = match (
-            child_field_id(field_id, "key"),
-            child_field_id(field_id, "value"),
-        ) {
-            (Some(key), Some(value)) => {
-                Some(format!("k{}_v{}", key.field_id()?, value.field_id()?))
-            }
+        let entry_id = |name| child_field_id(field_id, name).and_then(|entry| entry.id);
+        let entries_name = match (entry_id("key"), entry_id("value")) {
+            (Some(key), Some(value)) => Some(format!("k{key}_v{value}")),
             _ => None,
         };
         let items = self.record(&entries, field_id, entries_name.as_deref())?;
@@ -372,10 +367,9 @@ impl<'a> SchemaGenerator<'a> {
         logical_type: &LogicalType,
         field_id: Option<&FieldId>,
     ) -> Result<Json> {
-        let schema_name = match field_id {
-            Some(field_id) if logical_type.id()? == LogicalTypeID::Struct => {
-                format!("r{}", field_id.field_id()?)
-            }
+        let id = field_id.and_then(|field_id| field_id.id);
+        let schema_name = match id {
+            Some(id) if logical_type.id()? == LogicalTypeID::Struct => format!("r{id}"),
             _ => output_name.clone(),
         };
         let mut field_type = self.json_type(logical_type, field_id, Some(&schema_name))?;
@@ -385,8 +379,8 @@ impl<'a> SchemaGenerator<'a> {
 
         let mut field = Map::new();
         field.insert("type".to_owned(), field_type);
-        if let Some(field_id) = field_id {
-            field.insert("field-id".to_owned(), Json::from(field_id.field_id()?));
+        if let Some(id) = id {
+            field.insert("field-id".to_owned(), Json::from(id));
         }
         field.insert("name".to_owned(), Json::from(output_name));
         Ok(Json::Object(field))

@@ -177,6 +177,16 @@ fn schema_names_records_after_field_ids() -> Result<()> {
             "FIELD_IDS {'field1': {'__duckdb_field_id': 301, '__duckdb_nullable': false}, 'field2': 303}, ROOT_NAME 'test'",
             r#"{"type":"record","name":"test","fields":[{"name":"field1","type":{"type":"int"},"field-id":301},{"name":"field2","type":["null",{"type":"int"}],"field-id":303},{"name":"field3","type":["null",{"type":"int"}]}]}"#,
         ),
+        (
+            "SELECT 1 field1, MAP {'k': 'v'} field2",
+            "FIELD_IDS {'field1': {'__duckdb_nullable': false}, 'field2': {'key': {'__duckdb_nullable': false}, 'value': {'__duckdb_nullable': false}, '__duckdb_nullable': false}}, ROOT_NAME 'test'",
+            r#"{"type":"record","name":"test","fields":[{"name":"field1","type":{"type":"int"}},{"name":"field2","type":{"type":"array","logicalType": "map","items":{"type":"record","name":"record0","fields":[{"name":"key","type":{"type":"string"}},{"name":"value","type":{"type":"string"}}]}}}]}"#,
+        ),
+        (
+            "SELECT {'i': 128} field1, [{'i': 128}] field2",
+            "FIELD_IDS {'field1': {'i': 43}, 'field2': {'list': {'i': 44, '__duckdb_nullable': false}}}, ROOT_NAME 'test'",
+            r#"{"type":"record","name":"test","fields":[{"name":"field1","type":["null",{"type":"record","name":"field1","fields":[{"name":"i","type":["null",{"type":"int"}],"field-id":43}]}]},{"name":"field2","type":["null",{"type":"array","items":{"type":"record","name":"record0","fields":[{"name":"i","type":["null",{"type":"int"}],"field-id":44}]}}]}]}"#,
+        ),
     ];
     for (index, (query, options, expected)) in cases.into_iter().enumerate() {
         let target = copy_to(&conn, &dir, &format!("{index}.avro"), query, options)?;

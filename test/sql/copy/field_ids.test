@@ -106,22 +106,3 @@ COPY (
 	},
 	ROOT_NAME 'manifest_file'
 );
-
-# A nested specification needs the column's own id.
-statement error
-COPY (
-	SELECT {'x': 1} a
-) TO '__TEST_DIR__/field_ids_no_own_id.avro' (
-	FIELD_IDS {'a': {'x': 2}}
-);
-----
-Binder Error: Field id of the field is not set
-
-statement error
-COPY (
-	SELECT 1 a
-) TO '__TEST_DIR__/field_ids_nullable_only.avro' (
-	FIELD_IDS {'a': {'__duckdb_nullable': false}}
-);
-----
-Binder Error: Field id of the field is not set
